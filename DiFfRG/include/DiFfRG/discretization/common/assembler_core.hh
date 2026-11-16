@@ -402,8 +402,11 @@ namespace DiFfRG
       auto locate_EoM(CellIterator &cell, const VectorType &solution, const EoMFun &EoM_fun,
                       const PostprocessFun &postprocess) const
       {
+        EoMLocalField<dim> local_field;
+        if constexpr (requires { derived().eom_local_field(solution, EoM_fun); })
+          if (EoM_config.polishes(dim)) local_field = derived().eom_local_field(solution, EoM_fun);
         auto result = get_EoM_point_with_potential(cell, solution, dof_handler, mapping, EoM_fun, postprocess,
-                                                   EoM_config, EoM_minimum_guess, &potential_cache);
+                                                   EoM_config, EoM_minimum_guess, &potential_cache, local_field);
         if (result.potential) EoM_minimum_guess = result.potential->minimum;
         return result;
       }
@@ -466,6 +469,28 @@ namespace DiFfRG
           readouts_with(data_out, solution, variables, UnusedPotential{});
       }
 
+      /**
+       * @brief With a non-default `EoM_root_polish`: one row of `<run>_eom.csv` (the default
+       * readout "primary"; `<run>_eom_<id>.csv` for other readouts) per output: the EoM point, the smoothed minimum and the distance
+       * between them, the polish status (0 none, 1 interior, 2 face, 3 boundary, 4 fallback) and the smallest
+       * eigenvalue of the symmetric EoM-field Jacobian at the point (negative: not a minimum of that field).
+       */
+      template <typename Id>
+      void write_eom_diagnostics(OutputFrame<dim, VectorType> &data_out, const Id &id,
+                                 const EoMResult<dim, NumberType> &result) const
+      {
+        if (EoM_config.root_polish == Config::EoMConfig::default_root_polish) return;
+        const std::string name = std::string(id);
+        auto table = data_out.table(name == "primary" ? "eom.csv" : "eom_" + name + ".csv");
+        for (int d = 0; d < dim; ++d)
+          table.value("x" + std::to_string(d), result.point[d]);
+        for (int d = 0; d < dim; ++d)
+          table.value("smoothed_x" + std::to_string(d), result.smoothed_minimum[d]);
+        table.value("shift", result.point.distance(result.smoothed_minimum));
+        table.value("polish_status", static_cast<int>(result.polish));
+        table.value("hessian_min_eigenvalue", result.hessian_min_eigenvalue);
+      }
+
       /// readouts() with the raw potential @p potential (or UnusedPotential) in the solution tuples.
       template <typename Potential>
       void readouts_with(OutputFrame<dim, VectorType> &data_out, const VectorType &solution,
@@ -494,6 +519,7 @@ namespace DiFfRG
             }
             outputter(data_out, EoM,
                       this->derived().solution_tie(readout_solution, std::as_const(extracted), variables));
+            this->write_eom_diagnostics(data_out, id, EoM_result);
             data_out.attach_eom_potential(std::move(EoM_result));
           } else {
             validate_readout_helper_arity<decltype(args)...>();

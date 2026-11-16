@@ -30,6 +30,15 @@ namespace DiFfRG::Config
                                                          default_raw_potential_recover_mass_hessian);
     raw_potential_mass_hessian_jump_threshold = config.get_double(
         "/discretization/raw_potential_mass_hessian_jump_threshold", default_raw_potential_mass_hessian_jump_threshold);
+    const std::string polish = config.get_string("/discretization/EoM_root_polish", "1d");
+    if (polish == "1d")
+      root_polish = RootPolish::one_d;
+    else if (polish == "all")
+      root_polish = RootPolish::all;
+    else if (polish == "off")
+      root_polish = RootPolish::off;
+    else
+      throw std::invalid_argument("EoM_root_polish must be \"1d\", \"all\" or \"off\", not \"" + polish + "\".");
     validate();
   }
 
@@ -45,7 +54,8 @@ namespace DiFfRG::Config
     "EoM_max_backtracks": {},
     "raw_potential_order": {},
     "raw_potential_recover_mass_hessian": {},
-    "raw_potential_mass_hessian_jump_threshold": {}
+    "raw_potential_mass_hessian_jump_threshold": {},
+    "EoM_root_polish": "1d"
   }}
 }})",
                        default_abs_tol, default_max_iter, default_smoothing_length, default_bound_tolerance,

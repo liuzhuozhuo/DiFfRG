@@ -92,6 +92,8 @@ namespace DiFfRG
     {
     public:
       static constexpr int dim = 2;
+      /// Ghost cells: affine extrapolation on every side.
+      template <typename Model> using Boundaries = def::FVDefaultBoundaries<Model>;
 
       /// Numerical parameters, see the table in invariant_coordinates.hh.
       struct Parameters {
@@ -165,6 +167,7 @@ namespace DiFfRG
         state.U1 = {{u[0] - s * w, u[0] + (1. - s) * w}};
         for (auto &row : state.U2)
           row.fill(NT(0.));
+        fill_radial_mass(state);
         return state;
       }
 
@@ -197,6 +200,7 @@ namespace DiFfRG
           }
         }
         state.U2[1][0] = state.U2[0][1];
+        fill_radial_mass(state);
         return state;
       }
 
@@ -291,6 +295,16 @@ namespace DiFfRG
       template <typename F> InvariantFields<dim, double> initial_fields(const Point<dim> &x, const F &f) const
       {
         return {{f(std::max(x[0], 0.)), 0.}};
+      }
+
+      /// The fields for the Goldstone masses @p U1: \f$v = (1-s)U_1 + sU_2\f$, \f$w = U_2 - U_1\f$ (W form:
+      /// \f$W = r\,(U_2 - U_1)\f$).
+      template <typename NT>
+      InvariantFields<dim, NT> fields_from_rho_gradient(const Point<dim> &x, const std::array<NT, dim> &U1) const
+      {
+        const double s = x[1];
+        const NT w = U1[1] - U1[0];
+        return {{NT((1. - s) * U1[0] + s * U1[1]), prm.form == PolarForm::w ? w : NT(std::max(x[0], 0.) * w)}};
       }
 
       /// For the second field \f$|v|\f$ (w form) or \f$r|v|\f$ (W form): its round-off from \f$s\f$-differences of

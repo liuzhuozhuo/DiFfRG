@@ -7,6 +7,7 @@
 #include <DiFfRG/discretization/FV/coordinates/invariant_coordinates.hh>
 #include <DiFfRG/discretization/common/solution_sample.hh>
 #include <DiFfRG/model/batch.hh>
+#include <DiFfRG/model/gap_floor.hh>
 #include <DiFfRG/model/model.hh>
 
 // external libraries
@@ -18,6 +19,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 // clang-format off
@@ -59,6 +62,7 @@
  * | needs_restart | only for maps with `update` (PolarInvariants): refreshes the map's numerical state, never restarts |
  * | raw_potential_gradient | \f$\partial_{x^i} U\f$ in the grid coordinates (`potential_gradient` of the map), for the reconstructed potential |
  * | EoM | the same: the EoM point is the minimum of \f$U\f$. A model with explicit symmetry breaking shadows it |
+ * | floored_state | the state with floored propagator gaps (below), for the model to hand to its kernels |
  *
  * The split puts the curvature-free part of \f$\mathcal F\f$ into the hyperbolic flux, with its wave speed, and the
  * rest into the diffusion flux; with `potential_curvature_active()` false (e.g. far in the UV, where the curvature
@@ -74,6 +78,8 @@
  * | `template <typename NT, typename Batch> void potential_flux_batch(std::vector<NT> &F, const std::vector<FV::InvariantState<dim, NT>> &states, const Batch &batch) const` | per point | \f$\mathcal F\f$ at all states at once, e.g. one `map_points()` call; `states[i]` belongs to `batch.x(i)` |
  * | `template <typename NT, typename Solution> NT potential_curvature_flux(const FV::InvariantState<dim, NT> &state, const Point<dim> &x, const Solution &sol) const` | difference of two potential_flux | the curvature part \f$\mathcal F(U_a, U_{ab}) - \mathcal F(U_a, 0)\f$ |
  * | `template <typename NT, typename Batch> void potential_curvature_flux_batch(std::vector<NT> &D, const std::vector<FV::InvariantState<dim, NT>> &states, const Batch &batch) const` | difference of two potential_flux_batch | the curvature part at all states at once |
+ * | `double gap_floor_k2() const` | \f$k^2\f$ of def::fRG (`get_k()`) | the scale \f$k^2\f$ of the gap floor |
+ * | `std::array<double, n_invariants> gap_floor_shift() const` | 0 | static mass shifts \f$\delta_a\f$ of the gaps, \f$q_\ast + U_a - \delta_a\f$ (gap_floor.hh), e.g. \f$\mu^2\f$ of a chemical potential |
  *
  * The curvature hooks let a model take the difference inside its integrand (less cancellation) or treat points
  * where only the full flux is singular separately.
@@ -83,9 +89,28 @@
  * The batched path of evaluate_batch writes only the gradient fields' flux and diffusion flux (and calls source()
  * per point); a model with fluxes of further FE functions and a `potential_flux_batch` shadows evaluate_batch too.
  *
+ * ### Gap floor (gap_floor.hh)
+ * Near convexity the gaps \f$q_* + m^2\f$ of the interior approach the regulator pole and the implicit solve fails.
+ * With `/discretization/gap_floor/eps` > 0 the model passes its states through `floored_state(state)` before the
+ * propagators see them: Goldstone masses `U1` and the mass matrix `M` floored, exactly unchanged for gaps
+ * \f$\geq 2\varepsilon k^2\f$. The floor is not applied behind the model's back, so terms of \f$\mathcal F\f$ that are no
+ * propagators (e.g. the LPA' rescaling \f$\eta_a\rho_aU_a\f$) keep the raw state:
+ * @code
+ * template <typename NT, typename Solution>
+ * NT potential_flux(const FV::InvariantState<2, NT> &state, const Point<2> &x, const Solution &sol) const
+ * {
+ *   const auto in = this->floored_state(state);  // the kernel inputs
+ *   return kernel(in.U1[0], in.U1[1], in.M) + eta1 * state.rho[0] * state.U1[0];
+ * }
+ * @endcode
+ * The scale \f$k\f$ comes from def::fRG (or the `gap_floor_k2` hook). A model whose static gaps are \f$q_\ast + U_a -
+ * \delta_a\f$, e.g. with a chemical potential of a U(1) inside multiplet \f$a\f$ (\f$\delta_a = \mu^2\f$), returns the
+ * \f$\delta_a\f$ from `gap_floor_shift()`; the floor then acts on the shifted gaps.
+ *
  * ### Parameters
  * The ConfigTree constructor builds the map from the json (see invariant_coordinates.hh) and reads
- * `/discretization/invariant_coordinates/field_rel_tol` (default 0).
+ * `/discretization/invariant_coordinates/field_rel_tol` (default 0) and `/discretization/gap_floor/` (GapFloor,
+ * default off).
  */
 // clang-format on
 
@@ -133,17 +158,53 @@ namespace DiFfRG
         return {{static_cast<unsigned int>(typename Components::FEFunction_Descriptor{}(fields))...}};
       }
 
-      /// From a configured map and the relative tolerance of the gradient fields (0: uniform tolerance).
-      explicit GradientPotential(const Map &coordinates, const double field_rel_tol = 0.)
-          : m_coordinates(coordinates), m_field_rel_tol(field_rel_tol)
+      /// From a configured map, the relative tolerance of the gradient fields (0: uniform tolerance) and a gap floor
+      /// (default: off).
+      explicit GradientPotential(const Map &coordinates, const double field_rel_tol = 0.,
+                                 const GapFloor &gap_floor = GapFloor())
+          : m_coordinates(coordinates), m_field_rel_tol(field_rel_tol), m_gap_floor(gap_floor)
       {
       }
 
-      /// The map from the json, see invariant_coordinates.hh.
+      /// The map from the json, see invariant_coordinates.hh, and the gap floor (gap_floor.hh).
       explicit GradientPotential(const ConfigTree &json)
           : m_coordinates(json),
-            m_field_rel_tol(json.get_double("/discretization/invariant_coordinates/field_rel_tol", 0.))
+            m_field_rel_tol(json.get_double("/discretization/invariant_coordinates/field_rel_tol", 0.)),
+            m_gap_floor(json)
       {
+      }
+
+      /// The gap floor (gap_floor.hh).
+      const GapFloor &gap_floor() const { return m_gap_floor; }
+
+      /// The scale \f$k^2\f$ of the gap floor: the model's `gap_floor_k2()`, else \f$k^2\f$ of def::fRG.
+      double floor_k2() const
+      {
+        if constexpr (requires(const Model &m) { m.gap_floor_k2(); })
+          return asImp().gap_floor_k2();
+        else if constexpr (std::is_base_of_v<fRG, Model>) {
+          const double k = static_cast<const fRG &>(asImp()).get_k();
+          return k * k;
+        } else
+          throw std::logic_error("GradientPotential: the gap floor needs the scale k; derive the model from def::fRG "
+                                 "or give it `double gap_floor_k2() const`.");
+      }
+
+      /// The static mass shifts \f$\delta_a\f$ of the gaps: the model's `gap_floor_shift()`, else 0.
+      std::array<double, n_invariants> floor_shift() const
+      {
+        if constexpr (requires(const Model &m) { m.gap_floor_shift(); })
+          return asImp().gap_floor_shift();
+        else
+          return {};
+      }
+
+      /// @p state with the propagator gaps floored (GapFloor::state); @p state itself if the floor is off.
+      template <typename NT>
+      FV::InvariantState<n_invariants, NT> floored_state(const FV::InvariantState<n_invariants, NT> &state) const
+      {
+        if (!m_gap_floor.enabled()) return state;
+        return m_gap_floor.state(state, floor_k2(), floor_shift());
       }
 
       /// The coordinate map.
@@ -323,8 +384,7 @@ namespace DiFfRG
                 else {
                   auto states0 = states;
                   for (auto &st : states0)
-                    for (auto &row : st.U2)
-                      row.fill(NT(0.));
+                    FV::strip_curvature(st);
                   std::vector<NT> J0(n, NT(0.));
                   asImp().potential_flux_batch(J, states, batch);
                   asImp().potential_flux_batch(J0, states0, batch);
@@ -354,10 +414,23 @@ namespace DiFfRG
         return m_coordinates.potential_gradient(x, gradient_fields<double>(u));
       }
 
-      /// The EoM point is the minimum of \f$U\f$: \f$\partial_{x^i} U = 0\f$.
+      /**
+       * @brief The EoM point is the minimum of \f$U - J\f$: \f$\partial_{x^i} U - \partial_{x^i} J = 0\f$.
+       *
+       * \f$J\f$ is an explicit breaking that is kept out of the flowing potential (e.g. \f$J = c\,\sigma_1\f$, which
+       * does not flow in the LPA): a model that defines `std::array<double, dim> explicit_breaking_gradient(const
+       * Point<dim> &x) const` returning \f$\partial_{x^i} J\f$ in the grid coordinates shifts the EoM by it; without it,
+       * \f$J = 0\f$. On FV::SigmaInvariants \f$\partial_{\sigma_a}(c_a\sigma_a) = c_a\f$ is a constant.
+       */
       template <int dim, typename Vector> std::array<double, dim> EoM(const Point<dim> &x, const Vector &u) const
       {
-        return raw_potential_gradient(x, u);
+        auto g = raw_potential_gradient(x, u);
+        if constexpr (requires(const Model &m) { m.explicit_breaking_gradient(x); }) {
+          const auto J = asImp().explicit_breaking_gradient(x);
+          for (int i = 0; i < dim; ++i)
+            g[i] -= J[i];
+        }
+        return g;
       }
 
       /// One wave-speed block per gradient field; all other FE functions share one further block.
@@ -403,6 +476,7 @@ namespace DiFfRG
     protected:
       Map m_coordinates;
       double m_field_rel_tol;
+      GapFloor m_gap_floor;
     };
   } // namespace def
 } // namespace DiFfRG

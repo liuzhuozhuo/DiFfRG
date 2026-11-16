@@ -1655,3 +1655,126 @@ TEST_CASE("The 1D EoM polish does not move to a higher, metastable minimum", "[d
   CHECK(fv[0] < 0.03);
   CHECK(cg[0] < 0.03);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// nD root polish (EoM_root_polish = all)
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace
+{
+  /// get_EoM_point_with_potential on an FV source of @p model, with EoM_root_polish = all and an optional field.
+  template <int dim, typename Model>
+  auto polish_with_model(const Model &model, const EoMLocalField<dim> &field = {})
+  {
+    using Discretization = FV::Discretization<typename Model::Components, RectangularMesh<dim>, double>;
+    setup_logger();
+    auto json = make_json(0);
+    RectangularMesh<dim> mesh{Config::ConfigurationMesh<dim>(json)};
+    Discretization discretization(mesh, json);
+    FE::FlowingVariables initial_condition(discretization);
+    initial_condition.interpolate(model);
+    const auto &dof_handler = discretization.get_dof_handler();
+    auto EoM_cell = dof_handler.begin_active();
+    auto config = Config::EoMConfig(json);
+    config.root_polish = Config::EoMConfig::RootPolish::all;
+    return get_EoM_point_with_potential(
+        EoM_cell, initial_condition.spatial_data(), dof_handler, discretization.get_mapping(),
+        [&](const auto &p, const auto &values) { return model.EoM(p, values); },
+        [&](const auto &p, const auto &) { return p; }, config, std::optional<Point<dim>>{},
+        static_cast<DiFfRG::internal::PotentialSystemCache<dim, double> *>(nullptr), field);
+  }
+
+  using Cell2 = typename dealii::DoFHandler<2>::active_cell_iterator;
+} // namespace
+
+TEST_CASE("EoM root polish keys are parsed and validated", "[discretization][EoM][polish][configuration]")
+{
+  auto json = make_json(0);
+  CHECK(Config::EoMConfig(json).root_polish == Config::EoMConfig::RootPolish::one_d);
+  json().as_object()["discretization"].as_object()["EoM_root_polish"] = "all";
+  const Config::EoMConfig config(json);
+  CHECK(config.root_polish == Config::EoMConfig::RootPolish::all);
+  CHECK(config.polishes(2));
+  CHECK(Config::EoMConfig().polishes(1));
+  CHECK_FALSE(Config::EoMConfig().polishes(2));
+  json().as_object()["discretization"].as_object()["EoM_root_polish"] = "sometimes";
+  CHECK_THROWS(Config::EoMConfig(json));
+}
+
+TEST_CASE("nD root polish moves a smoothed FV minimum onto the exact root", "[discretization][EoM][polish][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  const Point<dim> expected(0.437, 0.583);
+  const ModelAffineEoM<dim> model(expected, {{{4., 1.25}, {1.25, 3.}}});
+  const auto result = polish_with_model<dim>(model);
+  CAPTURE(result.point[0], result.point[1], result.smoothed_minimum[0], result.smoothed_minimum[1]);
+  CHECK(result.polish == EoMPolishStatus::interior);
+  CHECK(distance(result.point, expected) < 1e-8);
+  CHECK(distance(result.point, expected) <= distance(result.smoothed_minimum, expected) + 1e-14);
+  // smallest eigenvalue of {{4, 1.25}, {1.25, 3}}
+  CHECK(result.hessian_min_eigenvalue == Catch::Approx(3.5 - std::sqrt(0.25 + 1.5625)).epsilon(1e-5));
+}
+
+TEST_CASE("nD root polish finds the minimum at a kink, on a boundary, and falls back",
+          "[discretization][EoM][polish][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  const ModelAffineEoM<dim> model(Point<dim>(0.48, 0.52), {{{3., 0.}, {0., 3.}}});
+  const double b = 0.52;
+
+  SECTION("kink: F_0 jumps from -1 to +2 across the face x_0 = 0.5")
+  {
+    const EoMLocalField<dim> field = [&](const Cell2 &cell, const Point<dim> &x) {
+      return std::array<double, dim>{{cell->center()[0] < 0.5 ? -1. : 2., 3. * (x[1] - b)}};
+    };
+    const auto result = polish_with_model<dim>(model, field);
+    CAPTURE(result.point[0], result.point[1]);
+    CHECK(result.polish == EoMPolishStatus::face);
+    CHECK(result.point[0] == Catch::Approx(0.5).margin(1e-12));
+    CHECK(result.point[1] == Catch::Approx(b).margin(1e-9));
+  }
+  SECTION("kink inside a cell: a plateau with slope -1 meets a steep wall at x_0 = 0.47")
+  {
+    // per cell linear, continuous: F_0 = -1 + 100 max(x_0 - 0.47, 0); root at 0.48
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{-1. + 100. * std::max(x[0] - 0.47, 0.), 3. * (x[1] - b)}};
+    };
+    const auto result = polish_with_model<dim>(model, field);
+    CHECK(result.polish == EoMPolishStatus::interior);
+    CHECK(result.point[0] == Catch::Approx(0.48).margin(1e-9));
+    CHECK(result.point[1] == Catch::Approx(b).margin(1e-9));
+    CHECK(result.hessian_min_eigenvalue == Catch::Approx(3.).epsilon(1e-4));
+  }
+  SECTION("boundary: F_0 > 0 everywhere, the minimum is on x_0 = 0")
+  {
+    const ModelAffineEoM<dim> near_boundary(Point<dim>(0.06, 0.52), {{{3., 0.}, {0., 3.}}});
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{0.5, 3. * (x[1] - b)}};
+    };
+    const auto result = polish_with_model<dim>(near_boundary, field);
+    CHECK(result.polish == EoMPolishStatus::boundary);
+    CHECK(result.point[0] == Catch::Approx(0.).margin(1e-12));
+    CHECK(result.point[1] == Catch::Approx(b).margin(1e-9));
+  }
+  SECTION("no root near the smoothed minimum: fallback")
+  {
+    const ModelAffineEoM<dim> centred(Point<dim>(0.5, 0.5), {{{3., 0.}, {0., 3.}}});
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &) {
+      return std::array<double, dim>{{1., 1.}};
+    };
+    const auto result = polish_with_model<dim>(centred, field);
+    CHECK(result.polish == EoMPolishStatus::fallback);
+    CHECK(distance(result.point, result.smoothed_minimum) == 0.);
+  }
+  SECTION("indefinite root rejected: a saddle F = (x_0 - 0.5, -(x_1 - 0.5)) has no acceptable interior candidate")
+  {
+    const ModelAffineEoM<dim> centred(Point<dim>(0.5, 0.5), {{{3., 0.}, {0., 3.}}});
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{x[0] - 0.5, -(x[1] - 0.5)}};
+    };
+    const auto result = polish_with_model<dim>(centred, field);
+    CHECK(result.polish != EoMPolishStatus::interior);
+  }
+}

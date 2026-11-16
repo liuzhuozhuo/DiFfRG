@@ -797,6 +797,9 @@ namespace DiFfRG
       /// The current RG time \f$t\f$.
       const double &get_time() const;
 
+      /// The current RG scale \f$k\f$ (e.g. for def::GradientPotential's gap floor).
+      const double &get_k() const;
+
     protected:
       const double Lambda;
       double t = 0., k = 0., k2 = 0., k3 = 0., k4 = 0., k5 = 0., k6 = 0.;

@@ -144,6 +144,20 @@
   the regular expansion at the origin (`FV::PolarOriginFit`) for the curvatures of the first cells. Parameters
   under `/discretization/invariant_coordinates/`; see `documentation/getting_started/models.md` and the example
   `Examples/ONxOMfiniteT` (the O(N1) x O(N2) model at finite T, polar and Cartesian, against the 1D O(N1 + N2) flow).
+- A gap floor for potential flows that approach convexity (`DiFfRG/model/gap_floor.hh`, `DiFfRG::GapFloor`). Near
+  convexity the interior gaps \(g = q_* + m^2\) approach the regulator pole and the implicit solver fails (Newton
+  trial states cross the pole). `/discretization/gap_floor/eps` floors every gap a propagator sees, exactly the
+  identity for \(g \geq 2\varepsilon k^2\). def::GradientPotential owns it: the model passes its kernel inputs
+  through `floored_state(state)`. Off by default. New: `def::fRG::get_k()`, and `fields_from_rho_gradient` on every
+  coordinate map.
+  A chemical potential of a U(1) inside a multiplet lowers its static gaps to \(q_* + U_a - \mu^2\): the model hook
+  `gap_floor_shift()` of def::GradientPotential returns these static shifts, and the floor acts on the shifted gaps
+  (e.g. the charged pions at isospin chemical potential).
+- Exact EoM point in more dimensions. `/discretization/EoM_root_polish` = `"all"` moves the minimum of the smoothed
+  potential onto an exact root of the EoM field in every dimension (before: in 1D only): interior zeros with a positive
+  semidefinite Jacobian, constrained minima on domain boundaries, and upward jumps across faces; under KT on the
+  readout reconstruction, so the readouts satisfy their EoM exactly. It writes `<run>_eom.csv` (point, smoothed
+  minimum, status, smallest Hessian eigenvalue). Default unchanged ("1d").
 - Flow snapshots and restarts. `/timestepping/snapshots/k` (or `/t`) makes a run write its complete
   state, including the full parameter tree, at those RG scales to `<run>_snapshot_<nnn>.h5`, and
   `--restart <file>` makes a later run continue from such a snapshot instead of starting at Λ. A

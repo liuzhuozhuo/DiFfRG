@@ -47,6 +47,7 @@
  * | FVDefaultBoundaries | 1, 2 | \f$(2u_P - u_1,\ 3u_P - 2u_1)\f$: affine | affine |
  * | OriginOddLinearExtrapolationBoundaries | 1, 2 | \f$(-u_1,\ -u_2)\f$, \f$u_P \to 0\f$: odd about \f$P\f$ | affine |
  * | OriginShiftedOddLinearExtrapolationBoundaries | 1 | \f$(2b - u_1,\ 2b - u_2)\f$, \f$u_P \to b\f$ | affine |
+ * | SigmaAxisBoundaries | 1, 2 | component \f$a\f$ at the axis \f$\sigma_a = 0\f$: \f$(-u_1,\ -u_2)\f$, \f$u_P \to 0\f$; the others \f$(u_1,\ u_2)\f$: parity about the centre of \f$P\f$ | affine |
  */
 // clang-format on
 
@@ -228,6 +229,57 @@ namespace DiFfRG
           u_stencil[lower_outer][even_component] = u_stencil[upper_inner][even_component];
         }
 
+        return true;
+      }
+    };
+
+    /**
+     * @brief The parity of the gradient of an even potential at the axes of field space, for grids in the fields
+     * \f$\sigma_a\f$ (FV::SigmaInvariants): the boundary cell \f$P\f$ is centred on the axis \f$\sigma_a = 0\f$.
+     *
+     * At a lower face normal to axis \f$a\f$: \f$u_a = \partial_{\sigma_a} U\f$ is odd in \f$\sigma_a\f$, so its ghosts are
+     * \f$(-u_1, -u_2)\f$ and \f$P\f$ counts as 0; every other component is even in \f$\sigma_a\f$, ghosts
+     * \f$(u_1, u_2)\f$ (\f$u_1, u_2\f$: the first and second interior cell). Both are reflections about the centre of
+     * \f$P\f$, the axis. Upper boundary: affine extrapolation.
+     *
+     * Unlike OriginOddLinearExtrapolationBoundaries, which reflects the even component about the face, this is
+     * consistent for a cell centred on the axis (the grid of each \f$\sigma_a\f$ starts at \f$-h/2\f$). Requires one
+     * component per dimension, component \f$a\f$ carried along axis \f$a\f$.
+     */
+    template <typename Model> class SigmaAxisBoundaries
+    {
+    public:
+      /// Fill the ghost cells of @p u_stencil and @p x_stencil for the boundary face at @p x_face; always true.
+      template <int dim, typename NumberType, size_t n_components>
+      bool apply_boundary_stencil(BoundaryStencilValues<dim, NumberType, n_components> &u_stencil,
+                                  BoundaryStencilPoints<dim> &x_stencil, const Point<dim> &x_face) const
+      {
+        static_assert(dim == 1 || dim == 2, "SigmaAxisBoundaries supports one- and two-dimensional FV domains.");
+        static_assert(n_components == dim, "SigmaAxisBoundaries requires one component per dimension.");
+
+        using namespace BoundaryStencilIndex;
+        const unsigned int axis = internal::BoundaryStencilGeometry<dim>::active_axis(x_stencil, x_face);
+        const auto side = internal::boundary_side(axis, x_stencil, x_face);
+        if (side == internal::BoundarySide::upper) {
+          internal::apply_affine_two_ghost_extrapolation(axis, side, u_stencil, x_stencil);
+          return true;
+        }
+
+        const double delta = internal::boundary_delta(axis, side, x_stencil);
+        x_stencil[lower_inner] = x_stencil[physical_cell];
+        x_stencil[lower_outer] = x_stencil[physical_cell];
+        x_stencil[lower_inner][axis] = x_stencil[physical_cell][axis] - delta;
+        x_stencil[lower_outer][axis] = x_stencil[physical_cell][axis] - 2.0 * delta;
+        for (size_t c = 0; c < n_components; ++c) {
+          if (c == axis) {
+            u_stencil[lower_inner][c] = -u_stencil[upper_inner][c];
+            u_stencil[lower_outer][c] = -u_stencil[upper_outer][c];
+            u_stencil[physical_cell][c] = NumberType(0.0);
+          } else {
+            u_stencil[lower_inner][c] = u_stencil[upper_inner][c];
+            u_stencil[lower_outer][c] = u_stencil[upper_outer][c];
+          }
+        }
         return true;
       }
     };

@@ -916,7 +916,6 @@ namespace DiFfRG
           }
           return result;
         }
-
       } // namespace internal
     } // namespace KurganovTadmor
   } // namespace FV

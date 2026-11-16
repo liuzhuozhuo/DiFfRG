@@ -112,22 +112,22 @@ namespace
     {
       for (size_t i = 0; i < states.size(); ++i) {
         auto s0 = states[i];
-        for (auto &row : s0.U2)
-          row.fill(NT(0.));
+        FV::strip_curvature(s0);
         D[i] = F(states[i]) - F(s0);
       }
     }
 
   private:
+    /// The flow from the radial mass matrix InvariantState::M, as models should build it (all maps provide it).
     template <typename NT> NT F(const FV::InvariantState<dim, NT> &s) const
     {
       const double r = k;
       if constexpr (dim == 1)
-        return 0.5 * r * ((N1 + N2 - 1.) / (r + s.U1[0]) + 1. / (r + s.U1[0] + 2. * s.rho[0] * s.U2[0][0]));
+        return 0.5 * r * ((N1 + N2 - 1.) / (r + s.U1[0]) + 1. / (r + s.M[0][0]));
       else {
-        const NT a = r + s.U1[0] + 2. * s.rho[0] * s.U2[0][0];
-        const NT d = r + s.U1[1] + 2. * s.rho[1] * s.U2[1][1];
-        const NT b = 2. * std::sqrt(s.rho[0] * s.rho[1]) * s.U2[0][1];
+        const NT a = r + s.M[0][0];
+        const NT d = r + s.M[1][1];
+        const NT b = s.M[0][1];
         return 0.5 * r * ((N1 - 1.) / (r + s.U1[0]) + (N2 - 1.) / (r + s.U1[1]) + (a + d) / (a * d - b * b));
       }
     }

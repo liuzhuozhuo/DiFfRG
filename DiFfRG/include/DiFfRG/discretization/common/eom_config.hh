@@ -22,11 +22,15 @@ namespace DiFfRG::Config
    * | `/discretization/raw_potential_order`                      | uint   | 2       | polynomial order of the raw potential, 2 or 3 |
    * | `/discretization/raw_potential_recover_mass_hessian`       | bool   | false   | DG0/FV only: recover a continuous Hessian field for the masses |
    * | `/discretization/raw_potential_mass_hessian_jump_threshold`| double | -1      | with the above: relative Hessian jump across a face above which the face is treated as a kink and one-sided values are used near it; -1 disables |
+   * | `/discretization/EoM_root_polish`                          | string | "1d"    | move the minimum of the smoothed potential onto an exact root of the EoM field: "1d" (only in one dimension), "all" (every dimension, including face and boundary roots), "off" |
    *
    * The constructors call validate(), which throws std::invalid_argument for values outside these ranges.
    */
   // clang-format on
   struct EoMConfig {
+    /// `/discretization/EoM_root_polish`.
+    enum class RootPolish { off, one_d, all };
+
     inline static constexpr double default_abs_tol = 1e-12;
     inline static constexpr unsigned int default_max_iter = 100;
     inline static constexpr double default_smoothing_length = -1.;
@@ -36,6 +40,7 @@ namespace DiFfRG::Config
     inline static constexpr unsigned int default_raw_potential_order = 2;
     inline static constexpr bool default_raw_potential_recover_mass_hessian = false;
     inline static constexpr double default_raw_potential_mass_hessian_jump_threshold = -1.;
+    inline static constexpr RootPolish default_root_polish = RootPolish::one_d;
 
     /// All defaults.
     EoMConfig() = default;
@@ -60,5 +65,12 @@ namespace DiFfRG::Config
     unsigned int raw_potential_order = default_raw_potential_order;
     bool raw_potential_recover_mass_hessian = default_raw_potential_recover_mass_hessian;
     double raw_potential_mass_hessian_jump_threshold = default_raw_potential_mass_hessian_jump_threshold;
+    RootPolish root_polish = default_root_polish;
+
+    /// Whether the root polish runs in @p dim field dimensions.
+    bool polishes(const int dim) const
+    {
+      return root_polish == RootPolish::all || (root_polish == RootPolish::one_d && dim == 1);
+    }
   };
 } // namespace DiFfRG::Config

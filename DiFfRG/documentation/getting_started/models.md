@@ -178,6 +178,20 @@ and momentum-dependent couplings feeding each other) are complete examples.
 [Output](output.md#writing-data-from-a-model). `readouts_multiple` registers several readouts, each with its own
 EoM.
 
+### EoM point at a kink
+
+The EoM point is the minimum of a smoothed reconstruction of the potential whose gradient is the EoM field. In one
+dimension it is then moved onto the exact root of the field (`/discretization/EoM_root_polish` = `"1d"`, the
+default). With `"all"` this root polish also runs in more dimensions: zeros inside cells (with a positive
+semidefinite Jacobian), constrained minima on domain boundaries, and faces where the normal component jumps upward,
+i.e. the minimum at a kink. A potential that flattens towards convexity (e.g. with the gap floor) has its minimum at
+such a kink, where the flat interior meets the steep wall, and the smoothing shifts the unpolished point into the
+interior.
+
+Under KT the polish runs on the readout reconstruction itself, so the point is a root of the field the readouts see.
+With `"all"` each readout writes `<run>_eom.csv`: the point, the smoothed minimum, the polish status and the smallest
+eigenvalue of the EoM-field Hessian at the point (negative: the point is not a minimum).
+
 ## The reconstructed potential
 
 FE functions usually describe derivatives of a potential, $u = \partial_\rho V$. For output, readouts and
@@ -320,6 +334,37 @@ model's `potential_flux_batch` for all points at once if it has one. In `extract
 `potential_state()` and `potential_third()` give $U_a, U_{ab}, U_{abc}$ at a point. The numerical parameters are under
 `/discretization/invariant_coordinates/`; the details are in the documentation of `invariant_coordinates.hh`,
 `polar_invariants.hh` and `gradient_potential.hh`.
+
+### Flowing through convexity: the gap floor
+
+In a broken phase the potential becomes flat inside its minimum as $k \to 0$; the flow does this by driving the gaps
+$g = q_* + m^2$ of the interior to the regulator pole, an infinitely stiff barrier at which the implicit solver fails
+(on the polar grid it is amplified by the $1/r$ weight of the origin row). `/discretization/gap_floor/eps` > 0 floors
+every gap a propagator sees, $g \mapsto h(g)$ with $h(g) = g$ for $g \geq 2\varepsilon k^2$ and
+$4f^2/(4f - g)$ below ($f = \varepsilon k^2$): no pole, exactly unchanged away from the barrier. The model applies it to
+the state it hands to its kernels:
+
+```cpp
+const auto in = this->floored_state(state); // U1 and the mass matrix M floored
+return kernel(in.U1[0], in.U1[1], in.M);
+```
+
+`q_star` is $q_*/k^2$ of the regulator (1 for Litim and PolynomialExp; `GapFloor::regulator_minimum<R>()`).
+
+The floor acts inside the flow $\mathcal F$, so the gradient fields stay the gradient of one potential. Do not add
+sources that act on the gradient fields separately (e.g. relaxing each floored Goldstone gap to the floor): with
+unequal masses they give the fields a curl, and in a condensed phase that produced a spurious minimum.
+
+With a chemical potential $\mu$ of a U(1) inside multiplet $a$ the static propagator gaps are $q_* + U_a - \mu^2$
+($(p_0 + i\mu)^2 \to -\mu^2$ at $p_0 = 0$), so the barrier moves. The model returns these static shifts, and the floor acts on the
+shifted gaps:
+
+```cpp
+// charged pions at isospin chemical potential: the second invariant is rho_c
+std::array<double, 2> gap_floor_shift() const { return {{0., mu_pi * mu_pi}}; }
+```
+
+See `gap_floor.hh`.
 
 ## Further reading
 

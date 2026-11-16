@@ -2,6 +2,8 @@
 #include <DiFfRG/discretization/FV/coordinates/invariant_coordinates.hh>
 #include <DiFfRG/discretization/FV/coordinates/polar_invariants.hh>
 #include <DiFfRG/discretization/FV/coordinates/polar_origin_fit.hh>
+#include <DiFfRG/discretization/FV/coordinates/sigma_invariants.hh>
+#include <DiFfRG/model/fv_boundaries.hh>
 #include <DiFfRG/discretization/common/solution_sample.hh>
 #include <DiFfRG/discretization/mesh/configuration_mesh.hh>
 
@@ -392,4 +394,206 @@ TEST_CASE("PolarInvariants: parameters and validation", "[FV][coordinates]")
   CHECK_THROWS(FV::PolarInvariants(uniform_axis(0., 1., 10), uniform_axis(0., 1.5, 8), {}));
   json.set_string("/discretization/invariant_coordinates/polar_form", "x");
   CHECK_THROWS(FV::PolarInvariants(json));
+}
+
+namespace
+{
+  /// The fields u_a = dU/dsigma_a = sigma_a U_a(sigma^2/2) of the cubic potential on the sigma grid.
+  std::array<double, 2> sigma_fields(const Cubic &U, double s1, double s2)
+  {
+    const auto g = U.U1(0.5 * s1 * s1, 0.5 * s2 * s2);
+    return {{s1 * g[0], s2 * g[1]}};
+  }
+
+  /// Sigma axes centred on 0: first cell [-h/2, h/2], h = 0.02.
+  FV::SigmaInvariants<2> sigma_map(double damping = 20.)
+  {
+    return FV::SigmaInvariants<2>({uniform_axis(-0.01, 1.99, 100), uniform_axis(-0.01, 1.99, 100)}, damping);
+  }
+
+  /// M_ab = U_a delta_ab + 2 sqrt(rho_a rho_b) U_ab of the cubic potential.
+  std::array<std::array<double, 2>, 2> cubic_mass(const Cubic &U, double p, double q)
+  {
+    const auto g = U.U1(p, q);
+    const auto h = U.U2(p, q);
+    const std::array<double, 2> rho{{p, q}};
+    std::array<std::array<double, 2>, 2> M;
+    for (int a = 0; a < 2; ++a)
+      for (int b = 0; b < 2; ++b)
+        M[a][b] = (a == b ? g[a] : 0.) + 2. * std::sqrt(rho[a] * rho[b]) * h[a][b];
+    return M;
+  }
+
+  struct NoModel {
+  };
+} // namespace
+
+TEST_CASE("SigmaInvariants: chain rule away from the axes", "[FV][coordinates]")
+{
+  const Cubic U;
+  const auto map = sigma_map();
+  const Point<2> x(0.31, 0.47);
+  const Field fields = [&](double s1, double s2) { return sigma_fields(U, s1, s2); };
+  FV::InvariantFields<2, double> u;
+  FV::InvariantFieldGradients<2, double> du;
+  FV::InvariantFieldHessians<2> d2u;
+  differentiate(fields, x, u, du, d2u);
+
+  const double p = 0.5 * x[0] * x[0], q = 0.5 * x[1] * x[1];
+  const auto st = map.state<double>(x, u, du);
+  CHECK(st.rho[0] == Catch::Approx(p));
+  CHECK(st.rho[1] == Catch::Approx(q));
+  const auto M = cubic_mass(U, p, q);
+  const auto U2 = U.U2(p, q);
+  for (int a = 0; a < 2; ++a) {
+    CHECK(st.U1[a] == Catch::Approx(U.U1(p, q)[a]).epsilon(1e-12));
+    for (int b = 0; b < 2; ++b) {
+      CHECK(st.M[a][b] == Catch::Approx(M[a][b]).epsilon(1e-7));
+      CHECK(st.U2[a][b] == Catch::Approx(U2[a][b]).epsilon(1e-6));
+    }
+  }
+  const auto U3 = map.third(x, u, du, d2u);
+  const auto U3e = U.U3();
+  for (int a = 0; a < 2; ++a)
+    for (int b = 0; b < 2; ++b)
+      for (int c = 0; c < 2; ++c)
+        CHECK(U3[a][b][c] == Catch::Approx(U3e[a][b][c]).epsilon(1e-4).margin(1e-6));
+
+  // the potential gradient in the grid coordinates is the fields themselves
+  CHECK(map.potential_gradient(x, u)[0] == u[0]);
+  CHECK(map.flux_weight(x, 0) == 1.);
+  CHECK(map.flux_weight(x, 1) == 1.);
+}
+
+TEST_CASE("SigmaInvariants: Goldstone masses and mass matrix on the axes", "[FV][coordinates]")
+{
+  const Cubic U;
+  const auto map = sigma_map();
+  const Field fields = [&](double s1, double s2) { return sigma_fields(U, s1, s2); };
+  FV::InvariantFields<2, double> u;
+  FV::InvariantFieldGradients<2, double> du;
+  FV::InvariantFieldHessians<2> d2u;
+
+  SECTION("on the sigma_1 axis")
+  {
+    const Point<2> x(0., 0.47);
+    differentiate(fields, x, u, du, d2u);
+    const double q = 0.5 * x[1] * x[1];
+    const auto st = map.state<double>(x, u, du);
+    CHECK(u[0] == 0.);
+    // l'Hopital: U_1 = d u_1 / d sigma_1 on the axis
+    CHECK(st.U1[0] == Catch::Approx(U.U1(0., q)[0]).epsilon(1e-7));
+    CHECK(st.U1[1] == Catch::Approx(U.U1(0., q)[1]).epsilon(1e-12));
+    const auto M = cubic_mass(U, 0., q);
+    for (int a = 0; a < 2; ++a)
+      for (int b = 0; b < 2; ++b)
+        CHECK(st.M[a][b] == Catch::Approx(M[a][b]).epsilon(1e-7).margin(1e-9));
+  }
+  SECTION("at the origin")
+  {
+    const Point<2> x(0., 0.);
+    differentiate(fields, x, u, du, d2u);
+    const auto st = map.state<double>(x, u, du);
+    for (int a = 0; a < 2; ++a) {
+      CHECK(std::isfinite(st.U1[a]));
+      CHECK(st.U1[a] == Catch::Approx(U.U1(0., 0.)[a]).epsilon(1e-7));
+      CHECK(st.M[a][a] == Catch::Approx(U.U1(0., 0.)[a]).epsilon(1e-7));
+    }
+    CHECK(st.M[0][1] == Catch::Approx(0.).margin(1e-9));
+  }
+  SECTION("inside the axis cell the blend stays close to U_a")
+  {
+    // the l'Hopital part d u_1 / d sigma_1 = U_1 + sigma_1^2 U_11 is off by O(sigma^2): here (1 - w) sigma^2 U_11
+    const Point<2> x(0.004, 0.47);
+    differentiate(fields, x, u, du, d2u);
+    const auto st = map.state<double>(x, u, du);
+    const double p = 0.5 * x[0] * x[0], q = 0.5 * x[1] * x[1];
+    const double w = x[0] / map.sigma_reg(0);
+    CHECK(st.U1[0] == Catch::Approx(U.U1(p, q)[0] + (1. - w) * x[0] * x[0] * U.U2(p, q)[0][0]).epsilon(1e-6));
+  }
+  SECTION("at the face of the axis cell values() is exact")
+  {
+    const Point<2> x(map.sigma_reg(0), 0.47);
+    const auto f = sigma_fields(U, x[0], x[1]);
+    const auto st = map.values<double>(x, FV::InvariantFields<2, double>{{f[0], f[1]}});
+    CHECK(st.U1[0] == Catch::Approx(U.U1(0.5 * x[0] * x[0], 0.5 * x[1] * x[1])[0]).epsilon(1e-12));
+    CHECK(st.M[0][0] == st.U1[0]);
+    CHECK(st.M[0][1] == 0.);
+  }
+}
+
+TEST_CASE("SigmaInvariants: grid validation, initial fields and curl damping", "[FV][coordinates]")
+{
+  CHECK_THROWS_AS(FV::SigmaInvariants<2>({uniform_axis(0., 2., 100), uniform_axis(-0.01, 1.99, 100)}, 20.),
+                  std::invalid_argument);
+  const auto map = sigma_map();
+  CHECK(map.sigma_reg(0) == Catch::Approx(0.01));
+
+  const Point<2> x(0.3, 0.4);
+  const auto f = [](double rho) { return -0.5 + 50. * rho; };
+  const auto u = map.initial_fields(x, f);
+  const double rho = 0.5 * (0.09 + 0.16);
+  CHECK(u[0] == Catch::Approx(0.3 * f(rho)));
+  CHECK(u[1] == Catch::Approx(0.4 * f(rho)));
+  const auto v = map.fields_from_rho_gradient(x, std::array<double, 2>{{2., 3.}});
+  CHECK(v[0] == Catch::Approx(0.6));
+  CHECK(v[1] == Catch::Approx(1.2));
+
+  // gradients carry no curl: no damping flux
+  const Cubic U;
+  const Field fields = [&](double s1, double s2) { return sigma_fields(U, s1, s2); };
+  FV::InvariantFields<2, double> w;
+  FV::InvariantFieldGradients<2, double> dw;
+  FV::InvariantFieldHessians<2> d2w;
+  differentiate(fields, x, w, dw, d2w);
+  FV::InvariantFieldGradients<2, double> D{};
+  map.damping_flux<double>(D, x, w, dw);
+  CHECK(D[0][1] == Catch::Approx(0.).margin(1e-9));
+  CHECK(D[1][0] == Catch::Approx(0.).margin(1e-9));
+}
+
+TEST_CASE("Coordinate maps fill the radial mass matrix", "[FV][coordinates]")
+{
+  const Cubic U;
+  const FV::CartesianInvariants<2> cart({uniform_axis(0., 1., 10), uniform_axis(0., 2., 10)}, 20.);
+  const Point<2> x(0.31, 0.47);
+  const Field gradient = [&](double p, double q) { return U.U1(p, q); };
+  FV::InvariantFields<2, double> u;
+  FV::InvariantFieldGradients<2, double> du;
+  FV::InvariantFieldHessians<2> d2u;
+  differentiate(gradient, x, u, du, d2u);
+  const auto st = cart.state<double>(x, u, du);
+  for (int a = 0; a < 2; ++a)
+    for (int b = 0; b < 2; ++b)
+      CHECK(st.M[a][b] == Catch::Approx((a == b ? st.U1[a] : 0.) +
+                                        2. * std::sqrt(st.rho[a] * st.rho[b]) * st.U2[a][b]));
+  const auto v = cart.values<double>(x, u);
+  CHECK(v.M[0][0] == v.U1[0]);
+  CHECK(v.M[0][1] == 0.);
+}
+
+TEST_CASE("SigmaAxisBoundaries: parity ghosts about the axis cell", "[FV][coordinates]")
+{
+  using namespace def::BoundaryStencilIndex;
+  const def::SigmaAxisBoundaries<NoModel> bc;
+  def::BoundaryStencilValues<2, double, 2> u{};
+  def::BoundaryStencilPoints<2> x{};
+  // boundary cell P centred on the sigma_1 axis, interior cells at h and 2h along axis 0
+  const double h = 0.02;
+  x[physical_cell] = Point<2>(0., 0.5);
+  x[upper_inner] = Point<2>(h, 0.5);
+  x[upper_outer] = Point<2>(2. * h, 0.5);
+  u[physical_cell] = {{0.3, 1.0}};
+  u[upper_inner] = {{0.7, 1.1}};
+  u[upper_outer] = {{1.2, 1.3}};
+  REQUIRE(bc.apply_boundary_stencil(u, x, Point<2>(-0.5 * h, 0.5)));
+  // component 0 is odd about the axis, the boundary cell counts as 0
+  CHECK(u[lower_inner][0] == -0.7);
+  CHECK(u[lower_outer][0] == -1.2);
+  CHECK(u[physical_cell][0] == 0.);
+  // component 1 is even about the axis
+  CHECK(u[lower_inner][1] == 1.1);
+  CHECK(u[lower_outer][1] == 1.3);
+  CHECK(x[lower_inner][0] == Catch::Approx(-h));
+  CHECK(x[lower_outer][0] == Catch::Approx(-2. * h));
 }

@@ -657,6 +657,42 @@ namespace DiFfRG
           return solution;
         }
 
+        /**
+         * @brief The EoM field for the nD root polish (`EoM_root_polish` = all): on each cell the readout
+         * reconstruction (cell value + readout gradient, as the readouts see it), cached per cell, through @p EoM_fun.
+         */
+        template <typename EoMFun>
+        EoMLocalField<dim> eom_local_field(const VectorType &solution_global, const EoMFun &EoM_fun) const
+        {
+          struct CellField {
+            Point centre;
+            std::array<NumberType, n_components> u;
+            GradientType gradients;
+          };
+          auto cache = std::make_shared<std::map<unsigned int, CellField>>();
+          return [this, &solution_global, &EoM_fun, cache](const typename dealii::DoFHandler<dim>::active_cell_iterator &cell,
+                                                            const Point &x) {
+            auto it = cache->find(cell->active_cell_index());
+            if (it == cache->end()) {
+              CellStencilData stencil;
+              fill_cell_stencil(Iterator(cell), solution_global, stencil);
+              const CellField f{stencil.cell.x, stencil.cell.u,
+                                Reconstructor::template compute_gradient<n_components>(
+                                    stencil.cell.x, stencil.cell.u, stencil.neighbors.x, stencil.neighbors.u)};
+              it = cache->emplace(cell->active_cell_index(), f).first;
+            }
+            const auto u = internal::reconstruct_u(it->second.u, it->second.centre, x, it->second.gradients);
+            dealii::Vector<NumberType> v(n_components);
+            for (uint c = 0; c < n_components; ++c)
+              v[c] = u[c];
+            const auto F = EoM_fun(x, v);
+            std::array<double, dim> out;
+            for (int d = 0; d < dim; ++d)
+              out[d] = (double)F[d];
+            return out;
+          };
+        }
+
         /// The point evaluation of the extractors and readouts; see DiFfRG::internal::AssemblerCore.
         template <typename PotentialEvaluation> struct PointEvaluation : ReadoutSolution {
           PotentialEvaluation potential;

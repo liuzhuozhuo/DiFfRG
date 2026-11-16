@@ -38,6 +38,8 @@
 #include <cmath>
 #include <deque>
 #include <limits>
+#include <functional>
+#include <type_traits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -164,11 +166,60 @@ namespace DiFfRG
   };
 
   /// Result of get_EoM_point_with_potential.
+  /**
+   * @brief Optional field for the nD root polish: `(cell, x) -> F(x)`, the EoM field at @p x from the solution on
+   * @p cell. Empty: the polish uses the cell's LocalSolution.
+   */
+  template <int dim>
+  using EoMLocalField = std::function<std::array<double, dim>(
+      const typename dealii::DoFHandler<dim>::active_cell_iterator &, const dealii::Point<dim> &)>;
+
+  /// How the root polish (`EoM_root_polish`) placed the EoM point.
+  enum class EoMPolishStatus {
+    /// No polish ran (EoM_root_polish off, or "1d" in more dimensions).
+    none,
+    /// A zero of the EoM field inside a cell.
+    interior,
+    /// A face where the normal component of the field jumps from negative to non-negative (a kink).
+    face,
+    /// A domain boundary the field points out of, with the remaining components zero (a constrained minimum).
+    boundary,
+    /// No acceptable root near the smoothed minimum: the smoothed minimum is kept.
+    fallback
+  };
+
+  /// Name of an EoMPolishStatus, for output.
+  inline const char *to_string(const EoMPolishStatus status)
+  {
+    switch (status) {
+    case EoMPolishStatus::interior:
+      return "interior";
+    case EoMPolishStatus::face:
+      return "face";
+    case EoMPolishStatus::boundary:
+      return "boundary";
+    case EoMPolishStatus::fallback:
+      return "fallback";
+    default:
+      return "none";
+    }
+  }
+
   template <int dim, typename NumberType> struct EoMResult {
     /// The EoM point.
     dealii::Point<dim> point;
     /// The reconstructed EoM potential; empty if `EoM_max_iter` is 0.
     std::optional<ReconstructedEoMPotential<dim, NumberType>> potential;
+    /// The minimum of the smoothed potential, before the root polish.
+    dealii::Point<dim> smoothed_minimum;
+    /// How the root polish placed the point.
+    EoMPolishStatus polish = EoMPolishStatus::none;
+    /**
+     * Smallest eigenvalue of the symmetric part of the EoM-field Jacobian at the point (the Hessian of the potential
+     * whose gradient is the EoM field), from the field the polish used; NaN when no nD polish ran. Negative: the
+     * point is not a minimum of that field.
+     */
+    double hessian_min_eigenvalue = std::numeric_limits<double>::quiet_NaN();
   };
 
   namespace internal
@@ -1581,6 +1632,324 @@ namespace DiFfRG
       }
     }
 
+    /// Result of polish_EoM_root_nd.
+    template <int dim> struct PolishResult {
+      dealii::Point<dim> point;
+      EoMPolishStatus status = EoMPolishStatus::fallback;
+      double hessian_min_eigenvalue = std::numeric_limits<double>::quiet_NaN();
+    };
+
+    /**
+     * @brief In any field dimension, move @p guess (the minimum of the smoothed potential) onto an exact root of the
+     * EoM field F, with the lowest potential among the candidates; see get_EoM_point_with_potential, step 4.
+     *
+     * @p field `(cell, x) -> std::array<double, dim>` is F at @p x evaluated from the solution on @p cell (the cell's
+     * own reconstruction: F may jump across faces). The candidates lie in the cell of @p guess and its neighbours
+     * out to two layers:
+     * - interior: F = 0 inside a cell, by a damped Newton iteration with a finite-difference Jacobian;
+     * - boundary: on a domain face x_d = const of a cell (or an edge/corner), the remaining components zero and
+     *   F_d pointing out of the domain (F_d >= 0 at a lower, <= 0 at an upper face): a constrained minimum;
+     * - face: on an interior face with normal d between two patch cells, F_d jumping from < 0 (lower cell) to >= 0
+     *   (upper cell), the tangential components of the mean of both sides zero: the minimum at a kink.
+     * Interior and boundary candidates must have a positive semidefinite symmetric Jacobian of their free components.
+     * The potential of a candidate relative to @p guess is the line integral of F along the segment from @p guess.
+     * With no candidate, @p guess is returned with status `fallback`.
+     */
+    template <int dim, typename LocalField>
+    PolishResult<dim> polish_EoM_root_nd(const dealii::Point<dim> &guess, const dealii::DoFHandler<dim> &dof_handler,
+                                         const dealii::Mapping<dim> &mapping, const LocalField &field,
+                                         const double abs_tol)
+    {
+      using Iterator = typename dealii::DoFHandler<dim>::active_cell_iterator;
+      using Vec = std::array<double, dim>;
+      PolishResult<dim> result{guess, EoMPolishStatus::fallback, std::numeric_limits<double>::quiet_NaN()};
+
+      const auto found = dealii::GridTools::find_active_cell_around_point(mapping, dof_handler, guess);
+      const Iterator start = found.first;
+      if (start == dof_handler.end()) return result;
+
+      // The patch: the cell of the guess and its neighbours, two layers.
+      std::vector<Iterator> patch{start};
+      for (uint layer = 0; layer < 2; ++layer) {
+        const std::vector<Iterator> frontier = patch;
+        for (const auto &member : frontier) {
+          std::vector<Iterator> neighbors;
+          dealii::GridTools::get_active_neighbors<dealii::DoFHandler<dim>>(member, neighbors);
+          for (const auto &n : neighbors)
+            if (std::find(patch.begin(), patch.end(), n) == patch.end()) patch.push_back(n);
+        }
+      }
+
+      struct Box {
+        Vec lo, hi;
+      };
+      std::vector<Box> boxes;
+      for (const auto &c : patch) {
+        Box b;
+        for (int d = 0; d < dim; ++d) {
+          b.lo[d] = std::numeric_limits<double>::infinity();
+          b.hi[d] = -std::numeric_limits<double>::infinity();
+        }
+        for (const auto v : c->vertex_indices())
+          for (int d = 0; d < dim; ++d) {
+            b.lo[d] = std::min(b.lo[d], c->vertex(v)[d]);
+            b.hi[d] = std::max(b.hi[d], c->vertex(v)[d]);
+          }
+        boxes.push_back(b);
+      }
+      const auto to_point = [](const Vec &v) {
+        dealii::Point<dim> p;
+        for (int d = 0; d < dim; ++d)
+          p[d] = v[d];
+        return p;
+      };
+      const auto F = [&](const size_t i, const Vec &x) { return field(patch[i], to_point(x)); };
+
+      // The scale of F on the patch, for relative tolerances.
+      double F_scale = 0.;
+      for (size_t i = 0; i < patch.size(); ++i) {
+        Vec c;
+        for (int d = 0; d < dim; ++d)
+          c[d] = 0.5 * (boxes[i].lo[d] + boxes[i].hi[d]);
+        for (const double f : F(i, c))
+          if (std::isfinite(f)) F_scale = std::max(F_scale, std::abs(f));
+      }
+      const double tol = std::max(abs_tol, 1e-10 * F_scale);
+
+      // The field a candidate solve uses: one cell, or the mean of two (a face).
+      struct Source {
+        size_t a, b;
+      };
+      const auto F_of = [&](const Source &src, const Vec &x) {
+        auto f = F(src.a, x);
+        if (src.b != src.a) {
+          const auto g = F(src.b, x);
+          for (int d = 0; d < dim; ++d)
+            f[d] = 0.5 * (f[d] + g[d]);
+        }
+        return f;
+      };
+
+      // Finite-difference Jacobian dF_i/dx_j, one-sided into the box.
+      const auto jacobian = [&](const Source &src, const Vec &x, const Box &box) {
+        Eigen::Matrix<double, dim, dim> J;
+        const auto f0 = F_of(src, x);
+        for (int j = 0; j < dim; ++j) {
+          const double width = box.hi[j] - box.lo[j];
+          double h = 1e-6 * (width > 0. ? width : 1.);
+          if (x[j] + h > box.hi[j]) h = -h;
+          Vec xp = x;
+          xp[j] += h;
+          const auto f1 = F_of(src, xp);
+          for (int i = 0; i < dim; ++i)
+            J(i, j) = (f1[i] - f0[i]) / h;
+        }
+        return J;
+      };
+
+      // Newton on the free components of F = 0 inside @p box, coordinates with fixed[d] held at x[d].
+      const auto solve = [&](const Source &src, const Box &box, const std::array<bool, dim> &fixed, Vec x,
+                             Vec &out) -> bool {
+        std::vector<int> freeidx;
+        for (int d = 0; d < dim; ++d)
+          if (!fixed[d]) freeidx.push_back(d);
+        const auto residual_norm = [&](const Vec &y) {
+          const auto f = F_of(src, y);
+          double r = 0.;
+          for (const int d : freeidx)
+            r = std::max(r, std::abs(f[d]));
+          return std::isfinite(r) ? r : std::numeric_limits<double>::infinity();
+        };
+        double r = residual_norm(x);
+        for (uint it = 0; it < 60 && r > tol; ++it) {
+          if (freeidx.empty()) break;
+          const auto J = jacobian(src, x, box);
+          const auto f = F_of(src, x);
+          const int n = freeidx.size();
+          Eigen::MatrixXd A(n, n);
+          Eigen::VectorXd rhs(n);
+          for (int i = 0; i < n; ++i) {
+            rhs[i] = -f[freeidx[i]];
+            for (int j = 0; j < n; ++j)
+              A(i, j) = J(freeidx[i], freeidx[j]);
+          }
+          const Eigen::VectorXd step = A.colPivHouseholderQr().solve(rhs);
+          if (!step.allFinite()) return false;
+          double alpha = 1.;
+          bool improved = false;
+          for (uint bt = 0; bt < 30; ++bt, alpha *= 0.5) {
+            Vec y = x;
+            for (int i = 0; i < n; ++i) {
+              const int d = freeidx[i];
+              y[d] = std::clamp(x[d] + alpha * step[i], box.lo[d], box.hi[d]);
+            }
+            const double ry = residual_norm(y);
+            if (ry < r) {
+              x = y, r = ry, improved = true;
+              break;
+            }
+          }
+          if (!improved) return false;
+        }
+        if (!(r <= tol)) return false;
+        out = x;
+        return true;
+      };
+
+      // Smallest eigenvalue of the symmetric part of the Jacobian (all components, and the free ones).
+      const auto min_eigenvalues = [&](const Source &src, const Vec &x, const Box &box,
+                                       const std::array<bool, dim> &fixed) {
+        const auto J = jacobian(src, x, box);
+        const Eigen::Matrix<double, dim, dim> S = 0.5 * (J + J.transpose());
+        const double all = Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, dim, dim>>(S).eigenvalues().minCoeff();
+        std::vector<int> freeidx;
+        for (int d = 0; d < dim; ++d)
+          if (!fixed[d]) freeidx.push_back(d);
+        double sub = std::numeric_limits<double>::infinity();
+        if (!freeidx.empty()) {
+          Eigen::MatrixXd Sf(freeidx.size(), freeidx.size());
+          for (size_t i = 0; i < freeidx.size(); ++i)
+            for (size_t j = 0; j < freeidx.size(); ++j)
+              Sf(i, j) = S(freeidx[i], freeidx[j]);
+          sub = Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>(Sf).eigenvalues().minCoeff();
+        }
+        return std::pair<double, double>{all, sub};
+      };
+
+      // Potential relative to the guess: the line integral of F from the guess, 8 x 4 Gauss points.
+      const auto cell_of = [&](const Vec &x) -> long {
+        for (size_t i = 0; i < patch.size(); ++i) {
+          bool inside = true;
+          for (int d = 0; d < dim; ++d)
+            inside = inside && x[d] >= boxes[i].lo[d] && x[d] <= boxes[i].hi[d];
+          if (inside) return i;
+        }
+        return -1;
+      };
+      Vec g;
+      for (int d = 0; d < dim; ++d)
+        g[d] = guess[d];
+      const auto potential = [&](const Vec &x) {
+        const dealii::QGauss<1> gauss(4);
+        constexpr uint pieces = 8;
+        double V = 0.;
+        for (uint piece = 0; piece < pieces; ++piece)
+          for (uint q = 0; q < gauss.size(); ++q) {
+            const double tau = (piece + gauss.point(q)[0]) / pieces;
+            Vec y;
+            for (int d = 0; d < dim; ++d)
+              y[d] = g[d] + tau * (x[d] - g[d]);
+            const long i = cell_of(y);
+            if (i < 0) return std::numeric_limits<double>::infinity(); // left the patch: not comparable
+            const auto f = F(i, y);
+            double dot = 0.;
+            for (int d = 0; d < dim; ++d)
+              dot += f[d] * (x[d] - g[d]);
+            V += gauss.weight(q) / pieces * dot;
+          }
+        return V;
+      };
+
+      struct Candidate {
+        Vec x;
+        EoMPolishStatus status;
+        double V, eig;
+      };
+      std::vector<Candidate> candidates;
+      const auto start_point = [&](const Box &box) {
+        Vec x;
+        for (int d = 0; d < dim; ++d)
+          x[d] = std::clamp(g[d], box.lo[d], box.hi[d]);
+        return x;
+      };
+      const double eig_tol = 1e-8;
+
+      for (size_t i = 0; i < patch.size(); ++i) {
+        const auto &cell = patch[i];
+        const Box &box = boxes[i];
+        const Source src{i, i};
+        // Every combination of coordinates held at a domain-boundary face of this cell: 3^dim choices
+        // (free, lower, upper), the all-free one being the interior candidate.
+        uint combos = 1;
+        for (int d = 0; d < dim; ++d)
+          combos *= 3;
+        for (uint code = 0; code < combos; ++code) {
+          std::array<bool, dim> fixed{};
+          std::array<int, dim> side{}; // -1 lower, +1 upper
+          Vec x = start_point(box);
+          bool valid = true;
+          uint c = code;
+          for (int d = 0; d < dim; ++d, c /= 3) {
+            const uint choice = c % 3;
+            if (choice == 0) continue;
+            const unsigned int face = 2 * d + (choice == 2 ? 1 : 0);
+            if (!cell->at_boundary(face)) {
+              valid = false;
+              break;
+            }
+            fixed[d] = true;
+            side[d] = choice == 2 ? 1 : -1;
+            x[d] = choice == 2 ? box.hi[d] : box.lo[d];
+          }
+          if (!valid) continue;
+          Vec root;
+          if (!solve(src, box, fixed, x, root)) continue;
+          const auto f = F_of(src, root);
+          bool kkt = true;
+          for (int d = 0; d < dim; ++d)
+            if (fixed[d]) kkt = kkt && (side[d] < 0 ? f[d] >= -tol : f[d] <= tol);
+          if (!kkt) continue;
+          const auto [all, sub] = min_eigenvalues(src, root, box, fixed);
+          const double scale = std::max(std::abs(all), 1e-300);
+          if (sub < -eig_tol * scale && std::isfinite(sub)) continue;
+          candidates.push_back({root, code == 0 ? EoMPolishStatus::interior : EoMPolishStatus::boundary, potential(root),
+                                all});
+        }
+        // Face candidates: the upper face in each direction, shared with a patch cell.
+        for (int d = 0; d < dim; ++d) {
+          const unsigned int face = 2 * d + 1;
+          if (cell->at_boundary(face) || !cell->neighbor(face)->is_active()) continue;
+          const Iterator upper(cell->neighbor(face));
+          const auto it = std::find(patch.begin(), patch.end(), upper);
+          if (it == patch.end()) continue;
+          const size_t j = it - patch.begin();
+          // the face: cell box with x_d at the upper bound, intersected with the neighbour's
+          Box fbox = box;
+          for (int e = 0; e < dim; ++e) {
+            fbox.lo[e] = std::max(box.lo[e], boxes[j].lo[e]);
+            fbox.hi[e] = std::min(box.hi[e], boxes[j].hi[e]);
+          }
+          fbox.lo[d] = fbox.hi[d] = box.hi[d];
+          std::array<bool, dim> fixed{};
+          fixed[d] = true;
+          Vec x = start_point(fbox);
+          x[d] = box.hi[d];
+          Vec root;
+          if (!solve(Source{i, j}, fbox, fixed, x, root)) continue;
+          const double below = F(i, root)[d], above = F(j, root)[d];
+          if (!(below < 0. && above >= 0.)) continue;
+          const auto [all_upper, sub_upper] = min_eigenvalues(Source{j, j}, root, boxes[j], fixed);
+          (void)sub_upper;
+          candidates.push_back({root, EoMPolishStatus::face, potential(root), all_upper});
+        }
+      }
+
+      const Candidate *best = nullptr;
+      for (const auto &cand : candidates)
+        if (std::isfinite(cand.V) && (!best || cand.V < best->V)) best = &cand;
+      if (best == nullptr) {
+        const long i = cell_of(g);
+        if (i >= 0) result.hessian_min_eigenvalue = min_eigenvalues(Source{size_t(i), size_t(i)}, g, boxes[i],
+                                                                    std::array<bool, dim>{})
+                                                        .first;
+        return result;
+      }
+      result.point = to_point(best->x);
+      result.status = best->status;
+      result.hessian_min_eigenvalue = best->eig;
+      return result;
+    }
+
   } // namespace internal
 
   /**
@@ -1682,9 +2051,15 @@ namespace DiFfRG
    *    and in the cell of @p initial_guess and its neighbours. A step stops when the gradient falls below
    *    `EoM_abs_tol` (at least \f$100\,\epsilon_{\rm machine}\f$); a coordinate within `EoM_bound_tolerance` of a
    *    cell face (in unit-cell coordinates) whose gradient points outward is held fixed.
-   * 4. In one dimension, move the minimum onto a zero of \f$F\f$: the candidates are the upward zeros of \f$F\f$ in
-   *    the minimum's cell and its neighbours, and domain boundaries \f$F\f$ points away from; the one with the lowest
-   *    \f$V\f$ (computed by integrating \f$F\f$) wins. This corrects the smoothing error of step 2 near steep fields.
+   * 4. Root polish (`EoM_root_polish`; default "1d": only in one dimension). Move the minimum onto an exact root of
+   *    \f$F\f$, which corrects the smoothing error of step 2 near steep fields and kinks. In one dimension the
+   *    candidates are the upward zeros of \f$F\f$ in the minimum's cell and its neighbours, and domain boundaries
+   *    \f$F\f$ points away from. In more dimensions ("all", internal::polish_EoM_root_nd) they are zeros inside cells
+   *    with a positive semidefinite Jacobian, constrained minima on domain boundaries, and faces where the normal
+   *    component jumps upward (kinks), out to two cell layers, evaluated on @p local_field (else the cell's
+   *    LocalSolution). The candidate with the lowest \f$V\f$ (integrating \f$F\f$) wins; none: the smoothed minimum
+   *    is kept (status `fallback`). The result records the smoothed minimum, the status and the smallest Hessian
+   *    eigenvalue at the point.
    * 5. Return `EoM_postprocess(x, u(x))` of the result.
    *
    * The parameters are described in Config::EoMConfig.
@@ -1704,14 +2079,46 @@ namespace DiFfRG
                                const dealii::DoFHandler<dim> &dof_handler, const dealii::Mapping<dim> &mapping,
                                const EoMFUN &get_EoM, const EoMPFUN &EoM_postprocess, const Config::EoMConfig &config,
                                const std::optional<dealii::Point<dim>> &initial_guess = std::nullopt,
-                               internal::PotentialSystemCache<dim, typename VectorType::value_type> *cache = nullptr)
+                               internal::PotentialSystemCache<dim, typename VectorType::value_type> *cache = nullptr,
+                               const std::type_identity_t<EoMLocalField<dim>> &local_field = {})
   {
     config.validate();
     if (config.max_iter == 0) return {.point = internal::get_origin(dof_handler, EoM_cell), .potential = std::nullopt};
 
     auto potential =
         internal::reconstruct_potential(EoM_cell, sol, dof_handler, mapping, get_EoM, config, initial_guess, cache);
-    auto EoM = internal::polish_EoM_root(potential.minimum, sol, dof_handler, mapping, get_EoM);
+    const dealii::Point<dim> smoothed_minimum = potential.minimum;
+    auto EoM = smoothed_minimum;
+    EoMPolishStatus polish = EoMPolishStatus::none;
+    double hessian_min_eigenvalue = std::numeric_limits<double>::quiet_NaN();
+    if (config.polishes(dim)) {
+      // "1d" keeps the original one-dimensional polish on LocalSolution; "all" uses the general polish, on the
+      // caller's field when there is one (the FV readout reconstruction: the point is then a root of the field
+      // the readouts see).
+      const bool general = dim > 1 || (config.root_polish == Config::EoMConfig::RootPolish::all && local_field);
+      if (!general) {
+        EoM = internal::polish_EoM_root(smoothed_minimum, sol, dof_handler, mapping, get_EoM);
+        polish = EoMPolishStatus::interior;
+      } else {
+        // The field the polish sees: the caller's (e.g. the FV readout reconstruction), else LocalSolution.
+        using Iterator = typename dealii::DoFHandler<dim>::active_cell_iterator;
+        std::map<Iterator, std::unique_ptr<internal::LocalSolution<dim, VectorType>>> local_solutions;
+        const auto field = [&](const Iterator &cell, const dealii::Point<dim> &x) -> std::array<double, dim> {
+          if (local_field) return local_field(cell, x);
+          auto &ls = local_solutions[cell];
+          if (!ls) ls = std::make_unique<internal::LocalSolution<dim, VectorType>>(sol, dof_handler, mapping, cell);
+          const auto F = get_EoM(x, (*ls)(x));
+          std::array<double, dim> out;
+          for (int d = 0; d < dim; ++d)
+            out[d] = (double)F[d];
+          return out;
+        };
+        const auto polished = internal::polish_EoM_root_nd(smoothed_minimum, dof_handler, mapping, field, config.abs_tol);
+        EoM = polished.point;
+        polish = polished.status;
+        hessian_min_eigenvalue = polished.hessian_min_eigenvalue;
+      }
+    }
     EoM_cell = dealii::GridTools::find_active_cell_around_point(mapping, dof_handler, EoM).first;
 
     dealii::Vector<typename VectorType::value_type> values(dof_handler.get_fe().n_components());
@@ -1722,7 +2129,11 @@ namespace DiFfRG
     EoM = EoM_postprocess(EoM, values);
     EoM_cell = dealii::GridTools::find_active_cell_around_point(dof_handler, EoM);
 
-    return {.point = EoM, .potential = std::move(potential)};
+    return {.point = EoM,
+            .potential = std::move(potential),
+            .smoothed_minimum = smoothed_minimum,
+            .polish = polish,
+            .hessian_min_eigenvalue = hessian_min_eigenvalue};
   }
 
   /// As above, with the three most common parameters given directly and the others at their defaults.

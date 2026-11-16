@@ -30,5 +30,7 @@ namespace DiFfRG
       k6 = powr<6>(k);
     }
     const double &fRG::get_time() const { return t; }
+
+    const double &fRG::get_k() const { return k; }
   } // namespace def
 } // namespace DiFfRG

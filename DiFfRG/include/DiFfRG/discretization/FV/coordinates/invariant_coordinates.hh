@@ -4,13 +4,16 @@
 #include <DiFfRG/common/config_tree.hh>
 #include <DiFfRG/discretization/FV/coordinates/axis_widths.hh>
 #include <DiFfRG/discretization/mesh/configuration_mesh.hh>
+#include <DiFfRG/model/fv_boundaries.hh>
 
 // external libraries
 #include <deal.II/base/point.h>
 #include <deal.II/base/tensor.h>
 
 // standard library
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 
@@ -44,6 +47,7 @@
  * |-----|--------------|--------|-----|
  * | CartesianInvariants<N> | \f$\rho_1, \dots, \rho_N\f$ | \f$U_a\f$ | any \f$N\f$; reference |
  * | PolarInvariants (polar_invariants.hh) | \f$r = \rho_1 + \rho_2\f$, \f$s = \rho_2 / r\f$ | \f$v = \partial_r U\f$ and \f$w\f$ or \f$W\f$ | \f$N = 2\f$ near \f$O(N_1 + N_2)\f$ symmetry |
+ * | SigmaInvariants<N> (sigma_invariants.hh) | the fields \f$\sigma_a = \sqrt{2\rho_a}\f$ | \f$\partial_{\sigma_a} U\f$ | broken phases near \f$\rho = 0\f$, flat interiors, field-linear terms |
  *
  * Near the symmetric point the curvature part of the flow is a diffusion along \f$\rho_1 + \rho_2\f$. On the
  * Cartesian grid that direction is diagonal, and the central KT stencil leaves an odd-even mode along the
@@ -57,13 +61,21 @@
  * | `static constexpr int dim` | number of invariants = mesh dimension |
  * | `invariants(x)` | \f$\rho_a\f$ at grid point \f$x\f$ |
  * | `potential_gradient(x, u)` | \f$\partial_{x^i} U\f$, the gradient of \f$U\f$ in the grid coordinates |
- * | `values(x, u)` | InvariantState with \f$\rho_a, U_a\f$ (\f$U_{ab} = 0\f$) |
- * | `state(x, u, du)` | InvariantState with \f$\rho_a, U_a, U_{ab}\f$ |
+ * | `values(x, u)` | InvariantState with \f$\rho_a, U_a\f$ (\f$U_{ab} = 0\f$, \f$M_{ab} = U_a\delta_{ab}\f$) |
+ * | `state(x, u, du)` | InvariantState with \f$\rho_a, U_a, U_{ab}, M_{ab}\f$ |
  * | `third(x, u, du, d2u)` | \f$U_{abc}\f$ |
  * | `flux_weight(x, i)` | factor on \f$\mathcal F\f$ in the flux of \f$u_i\f$ along \f$e_i\f$ |
  * | `damping_flux(D, x, u, du)` | adds the damping flux of the non-gradient mode to `D[i]` |
  * | `initial_fields(x, f)` | the fields of an \f$O(N)\f$-symmetric start, \f$U_a = f(\textstyle\sum_b \rho_b)\f$ |
  * | `tolerance_scale(x, u, i)` | a magnitude of \f$u_i\f$ for relative per-dof tolerances (0: none) |
+ * | `fields_from_rho_gradient<NT>(x, U)` | the fields with Goldstone masses \f$U_a\f$ at \f$x\f$ (linear in \f$U\f$; optional, not in the concept; e.g. for initial conditions) |
+ *
+ * Every map also names its ghost-cell closure, `template <typename Model> using Boundaries`, which a model built on
+ * def::GradientPotential inherits (`public Map::template Boundaries<MyModel>`).
+ *
+ * Models should build their propagators from InvariantState::M, the mass matrix of the radial modes, rather than
+ * from \f$U_{ab}\f$: every map provides it, and on SigmaInvariants it is the field-space hessian itself, regular on
+ * the axes where \f$U_{ab}\f$ is not.
  *
  * A map may also implement `update(t, sample, fields)`, called once per accepted time step with the solution at
  * the cell centres (see def::GradientPotential); PolarInvariants refits its origin expansion there.
@@ -89,8 +101,8 @@ namespace DiFfRG
     using namespace dealii;
 
     /**
-     * @brief A point of a potential of `dim` invariants: \f$\rho_a\f$, \f$U_a\f$ and \f$U_{ab}\f$ (symmetric, full
-     * storage).
+     * @brief A point of a potential of `dim` invariants: \f$\rho_a\f$, \f$U_a\f$, \f$U_{ab}\f$ and the radial mass
+     * matrix \f$M_{ab}\f$ (symmetric, full storage).
      */
     template <int dim, typename NT> struct InvariantState {
       /// The invariants \f$\rho_a\f$.
@@ -99,7 +111,39 @@ namespace DiFfRG
       std::array<NT, dim> U1{};
       /// \f$U_{ab} = \partial_{\rho_a}\partial_{\rho_b} U\f$; zero when built by values().
       std::array<std::array<NT, dim>, dim> U2{};
+      /**
+       * \f$M_{ab} = U_a\delta_{ab} + 2\sqrt{\rho_a\rho_b}\,U_{ab}\f$, the curvature of \f$U\f$ along the radial
+       * directions of the multiplets, i.e. the field-space hessian \f$\partial_{\sigma_a}\partial_{\sigma_b} U\f$ at
+       * \f$\phi_a = (0, \dots, 0, \sigma_a)\f$. The propagators of the radial modes are built from it.
+       * \f$U_a\delta_{ab}\f$ when built by values().
+       */
+      std::array<std::array<NT, dim>, dim> M{};
     };
+
+    /// Drops the curvature of a state: \f$U_{ab} = 0\f$ and \f$M_{ab} = U_a\delta_{ab}\f$, as values() builds it.
+    template <int dim, typename NT> void strip_curvature(InvariantState<dim, NT> &state)
+    {
+      for (int a = 0; a < dim; ++a)
+        for (int b = 0; b < dim; ++b) {
+          state.U2[a][b] = NT(0.);
+          state.M[a][b] = a == b ? state.U1[a] : NT(0.);
+        }
+    }
+
+    /**
+     * @brief Fills InvariantState::M from \f$\rho_a, U_a, U_{ab}\f$, for maps whose fields give \f$U_{ab}\f$ directly.
+     *
+     * The diagonal is \f$U_a + 2\rho_a U_{aa}\f$ as written, also where a stencil evaluates the map slightly outside the
+     * domain (\f$\rho_a < 0\f$ at ghost positions): it continues linearly there, as the models did before M existed.
+     * Only the off-diagonal square root is clamped.
+     */
+    template <int dim, typename NT> void fill_radial_mass(InvariantState<dim, NT> &state)
+    {
+      for (int a = 0; a < dim; ++a)
+        for (int b = 0; b < dim; ++b)
+          state.M[a][b] = a == b ? NT(state.U1[a] + 2. * state.rho[a] * state.U2[a][a])
+                                 : NT(2. * std::sqrt(std::max(state.rho[a] * state.rho[b], 0.)) * state.U2[a][b]);
+    }
 
     /// \f$U_{abc}\f$, fully symmetric, full storage.
     template <int dim> using InvariantThirdDerivatives = std::array<std::array<std::array<double, dim>, dim>, dim>;
@@ -147,6 +191,8 @@ namespace DiFfRG
     {
     public:
       static constexpr int dim = dim_;
+      /// Ghost cells: affine extrapolation on every side (\f$\rho_a = 0\f$ is no symmetry plane in \f$\rho\f$).
+      template <typename Model> using Boundaries = def::FVDefaultBoundaries<Model>;
 
       /// From the cell widths of every axis and the damping rate \f$c\f$.
       CartesianInvariants(const std::array<AxisWidths, dim> &widths, const double damping)
@@ -185,6 +231,7 @@ namespace DiFfRG
         state.U1 = u;
         for (auto &row : state.U2)
           row.fill(NT(0.));
+        fill_radial_mass(state);
         return state;
       }
 
@@ -197,6 +244,7 @@ namespace DiFfRG
         for (int a = 0; a < dim; ++a)
           for (int b = 0; b < dim; ++b)
             state.U2[a][b] = 0.5 * (du[a][b] + du[b][a]);
+        fill_radial_mass(state);
         return state;
       }
 
@@ -242,6 +290,13 @@ namespace DiFfRG
         InvariantFields<dim, double> u;
         u.fill(f(rho));
         return u;
+      }
+
+      /// The fields \f$u_a = U_a\f$ for the Goldstone masses @p U1.
+      template <typename NT>
+      InvariantFields<dim, NT> fields_from_rho_gradient(const Point<dim> & /*x*/, const std::array<NT, dim> &U1) const
+      {
+        return U1;
       }
 
       /// No relative tolerance.

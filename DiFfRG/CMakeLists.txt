@@ -233,23 +233,31 @@ endif()
 include(cmake/install_bundled.cmake)
 include(CMakePackageConfigHelpers)
 
+# Name of the installed CMake package, i.e. what downstream projects pass to
+# find_package(). A fork can install under its own name (e.g.
+# -DDIFFRG_PACKAGE_NAME=DiFfRG_2Dpolar) and sit next to an upstream install.
+# The imported target stays DiFfRG::DiFfRG either way.
+set(DIFFRG_PACKAGE_NAME "DiFfRG" CACHE STRING
+    "Name of the installed CMake package (find_package name)")
+set(_diffrg_pkg_dir ${CMAKE_INSTALL_LIBDIR}/cmake/${DIFFRG_PACKAGE_NAME})
+
 write_basic_package_version_file(
-  ${CMAKE_CURRENT_BINARY_DIR}/DiFfRGConfigVersion.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/${DIFFRG_PACKAGE_NAME}ConfigVersion.cmake
   VERSION 1.0.0
   COMPATIBILITY SameMajorVersion)
 
 configure_package_config_file(
-  "Config.cmake.in" "DiFfRGConfig.cmake"
-  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DiFfRG
+  "Config.cmake.in" "${DIFFRG_PACKAGE_NAME}Config.cmake"
+  INSTALL_DESTINATION ${_diffrg_pkg_dir}
   PATH_VARS CMAKE_INSTALL_LIBDIR)
 
 install(
   EXPORT DiFfRGTargets
   FILE DiFfRGTargets.cmake
   NAMESPACE DiFfRG::
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DiFfRG)
+  DESTINATION ${_diffrg_pkg_dir})
 
 # Install Config and ConfigVersion files
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/DiFfRGConfig.cmake"
-              "${CMAKE_CURRENT_BINARY_DIR}/DiFfRGConfigVersion.cmake"
-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/DiFfRG")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${DIFFRG_PACKAGE_NAME}Config.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/${DIFFRG_PACKAGE_NAME}ConfigVersion.cmake"
+        DESTINATION "${_diffrg_pkg_dir}")
