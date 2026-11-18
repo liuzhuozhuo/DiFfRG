@@ -291,3 +291,7 @@ TSWLatexianTemp*
 
 ## Julia Pkg manifests (generated)
 DiFfRG/julia/**/Manifest.toml
+
+## Working notes and local patches (not part of the library)
+PLAN*.md
+attic/
