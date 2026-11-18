@@ -23,6 +23,8 @@ namespace DiFfRG::Config
    * | `/discretization/raw_potential_recover_mass_hessian`       | bool   | false   | DG0/FV only: recover a continuous Hessian field for the masses |
    * | `/discretization/raw_potential_mass_hessian_jump_threshold`| double | -1      | with the above: relative Hessian jump across a face above which the face is treated as a kink and one-sided values are used near it; -1 disables |
    * | `/discretization/EoM_root_polish`                          | string | "1d"    | move the minimum of the smoothed potential onto an exact root of the EoM field: "1d" (only in one dimension), "all" (every dimension, including face and boundary roots), "off" |
+   * | `/discretization/EoM_select`                               | string | "lowest"| with the nD polish: "lowest" keeps the global minimum of the smoothed potential even if its polish falls back; "minimum" (needs `EoM_root_polish` = "all") then polishes the other local minima of the smoothed potential and takes the accepted root with the lowest potential, see get_EoM_point_with_potential |
+   * | `/discretization/EoM_fallback`                             | string | "smoothed"| with the nD polish, when no root is accepted: "smoothed" keeps the smoothed minimum; "grid" (needs `EoM_root_polish` = "all", two dimensions, a tensor-product mesh) polishes from the global minimum of the potential on the cell centres, integrated from the EoM field along the grid lines (internal::grid_minimum_seed), and keeps that cell centre if its polish falls back too |
    *
    * The constructors call validate(), which throws std::invalid_argument for values outside these ranges.
    */
@@ -30,6 +32,10 @@ namespace DiFfRG::Config
   struct EoMConfig {
     /// `/discretization/EoM_root_polish`.
     enum class RootPolish { off, one_d, all };
+    /// `/discretization/EoM_select`.
+    enum class Select { lowest, minimum };
+    /// `/discretization/EoM_fallback`.
+    enum class Fallback { smoothed, grid };
 
     inline static constexpr double default_abs_tol = 1e-12;
     inline static constexpr unsigned int default_max_iter = 100;
@@ -41,6 +47,8 @@ namespace DiFfRG::Config
     inline static constexpr bool default_raw_potential_recover_mass_hessian = false;
     inline static constexpr double default_raw_potential_mass_hessian_jump_threshold = -1.;
     inline static constexpr RootPolish default_root_polish = RootPolish::one_d;
+    inline static constexpr Select default_select = Select::lowest;
+    inline static constexpr Fallback default_fallback = Fallback::smoothed;
 
     /// All defaults.
     EoMConfig() = default;
@@ -66,6 +74,8 @@ namespace DiFfRG::Config
     bool raw_potential_recover_mass_hessian = default_raw_potential_recover_mass_hessian;
     double raw_potential_mass_hessian_jump_threshold = default_raw_potential_mass_hessian_jump_threshold;
     RootPolish root_polish = default_root_polish;
+    Select select = default_select;
+    Fallback fallback = default_fallback;
 
     /// Whether the root polish runs in @p dim field dimensions.
     bool polishes(const int dim) const

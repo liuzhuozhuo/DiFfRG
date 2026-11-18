@@ -143,6 +143,26 @@ namespace DiFfRG
      * @tparam Model the derived model class (CRTP).
      * @tparam Components_ a DiFfRG::ComponentDescriptor.
      */
+    /**
+     * @brief The model's own EoM field as the `eom_fun` of a readout: `ModelEoM{model}(x, u)` is `model.EoM(x, u)`.
+     *
+     * The type tells the assemblers that this readout's field is Model::EoM, so that they can use what they know
+     * about it: for a model with the optional hook `explicit_breaking` the smoothed potential of the EoM search is
+     * built with the exact breaking (EoMExplicitBreaking, eom.hh), as for the extractors. A plain lambda is searched
+     * as an unknown field. The default readouts_multiple() uses it; a model that overrides readouts_multiple() passes
+     * `def::ModelEoM{*this}` for the readouts at its own EoM to get the same.
+     */
+    template <typename Model> struct ModelEoM {
+      static constexpr bool is_model_EoM = true;
+      const Model &model;
+
+      template <typename Point_, typename Vector> auto operator()(const Point_ &x, const Vector &u) const
+      {
+        return model.EoM(x, u);
+      }
+    };
+    template <typename Model> ModelEoM(const Model &) -> ModelEoM<Model>;
+
     template <typename Model, typename Components_> class AbstractModel
     {
       Model &asImp()
@@ -489,11 +509,13 @@ namespace DiFfRG
        *
        * Override to output at several points: call `helper(id, eom_fun, out_fun)` once per readout, with
        * `eom_fun(x, u) -> std::array<double, dim>` (like EoM()) and `out_fun(output, x, sol)` (like readouts()).
+       * For a readout at the model's own EoM pass `def::ModelEoM{*this}` as `eom_fun` (as the default does), not a
+       * lambda calling EoM(): only then the search treats it as the extractors' search does (see def::ModelEoM).
        */
       template <typename FUN, typename DataOut> void readouts_multiple(FUN &helper, DataOut &) const
       {
         helper(
-            "primary", [&](const auto &x, const auto &u_i) { return asImp().EoM(x, u_i); }, // chiral EoM
+            "primary", ModelEoM<Model>{asImp()}, // chiral EoM
             [&](auto &output, const auto &x, const auto &sol) { asImp().readouts(output, x, sol); });
       }
 

@@ -39,6 +39,20 @@ namespace DiFfRG::Config
       root_polish = RootPolish::off;
     else
       throw std::invalid_argument("EoM_root_polish must be \"1d\", \"all\" or \"off\", not \"" + polish + "\".");
+    const std::string sel = config.get_string("/discretization/EoM_select", "lowest");
+    if (sel == "lowest")
+      select = Select::lowest;
+    else if (sel == "minimum")
+      select = Select::minimum;
+    else
+      throw std::invalid_argument("EoM_select must be \"lowest\" or \"minimum\", not \"" + sel + "\".");
+    const std::string fb = config.get_string("/discretization/EoM_fallback", "smoothed");
+    if (fb == "smoothed")
+      fallback = Fallback::smoothed;
+    else if (fb == "grid")
+      fallback = Fallback::grid;
+    else
+      throw std::invalid_argument("EoM_fallback must be \"smoothed\" or \"grid\", not \"" + fb + "\".");
     validate();
   }
 
@@ -55,7 +69,9 @@ namespace DiFfRG::Config
     "raw_potential_order": {},
     "raw_potential_recover_mass_hessian": {},
     "raw_potential_mass_hessian_jump_threshold": {},
-    "EoM_root_polish": "1d"
+    "EoM_root_polish": "1d",
+    "EoM_select": "lowest",
+    "EoM_fallback": "smoothed"
   }}
 }})",
                        default_abs_tol, default_max_iter, default_smoothing_length, default_bound_tolerance,
@@ -82,5 +98,9 @@ namespace DiFfRG::Config
     if (!valid_jump_threshold(raw_potential_mass_hessian_jump_threshold))
       throw std::invalid_argument(
           "raw_potential_mass_hessian_jump_threshold must be -1 (disabled), zero, or positive.");
+    if (select == Select::minimum && root_polish != RootPolish::all)
+      throw std::invalid_argument("EoM_select = \"minimum\" needs EoM_root_polish = \"all\".");
+    if (fallback == Fallback::grid && root_polish != RootPolish::all)
+      throw std::invalid_argument("EoM_fallback = \"grid\" needs EoM_root_polish = \"all\".");
   }
 } // namespace DiFfRG::Config

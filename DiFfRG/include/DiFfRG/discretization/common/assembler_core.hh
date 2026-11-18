@@ -36,6 +36,13 @@ namespace DiFfRG
 {
   namespace internal
   {
+    /// Whether @p Model defines the value of an explicit breaking, `double explicit_breaking(const Point<dim> &)` (see
+    /// AssemblerCore::locate_EoM). A namespace-scope concept: nvcc rejects the same requires-expression inside the
+    /// class template ("template constraint not satisfied" on deal.II's Point<dim> with dim a class member).
+    template <typename Model, int dim>
+    concept HasExplicitBreakingValue =
+        requires(const Model &m, const dealii::Point<dim> &x) { (double)m.explicit_breaking(x); };
+
     /**
      * @brief A solution vector, and optionally its time derivative, with the constraints applied: hanging-node
      * values from their masters, and the model's affine constraints. The timesteppers do not apply them, so the
@@ -204,7 +211,8 @@ namespace DiFfRG
           const auto EoM =
               locate_EoM(
                   cell, solution, [&](const auto &p, const auto &values) { return model.EoM(p, values); },
-                  [&](const auto &p, const auto &values) { return model.EoM_postprocess(p, values); })
+                  [&](const auto &p, const auto &values) { return model.EoM_postprocess(p, values); },
+                  /*model_EoM = */ true, /*remember_root = */ true)
                   .point;
           derived().prepare_point_evaluation(solution);
           return model.template needs_restart<dim, NumberType>(t, EoM, derived().extractor_sample(solution));
@@ -308,7 +316,8 @@ namespace DiFfRG
           EoM =
               locate_EoM(
                   cell, solution, [&](const auto &p, const auto &values) { return model.EoM(p, values); },
-                  [&](const auto &p, const auto &values) { return postprocess ? model.EoM_postprocess(p, values) : p; })
+                  [&](const auto &p, const auto &values) { return postprocess ? model.EoM_postprocess(p, values) : p; },
+                  /*model_EoM = */ true)
                   .point;
         if (set_EoM) {
           this->EoM = EoM;
@@ -397,17 +406,44 @@ namespace DiFfRG
        * @brief Locate the EoM, starting from @p cell, and move @p cell to the cell holding it.
        *
        * Also refreshes the starting guess of the next search.
+       *
+       * @param model_EoM whether @p EoM_fun is the model's EoM. If so and the model defines
+       * `double explicit_breaking(const Point<dim> &x) const` -- the value of an explicit breaking \f$J\f$ with
+       * EoM \f$= \f$ raw_potential_gradient \f$- \nabla J\f$ -- the smoothed potential of the search is
+       * reconstructed from raw_potential_gradient and the exact \f$J\f$ subtracted; see EoMExplicitBreaking.
        */
       template <typename EoMFun, typename PostprocessFun>
       auto locate_EoM(CellIterator &cell, const VectorType &solution, const EoMFun &EoM_fun,
-                      const PostprocessFun &postprocess) const
+                      const PostprocessFun &postprocess, [[maybe_unused]] const bool model_EoM = false,
+                      const bool remember_root = false) const
       {
         EoMLocalField<dim> local_field;
         if constexpr (requires { derived().eom_local_field(solution, EoM_fun); })
           if (EoM_config.polishes(dim)) local_field = derived().eom_local_field(solution, EoM_fun);
-        auto result = get_EoM_point_with_potential(cell, solution, dof_handler, mapping, EoM_fun, postprocess,
-                                                   EoM_config, EoM_minimum_guess, &potential_cache, local_field);
+        EoMExplicitBreaking<dim, typename VectorType::value_type> explicit_breaking;
+        if constexpr (HasExplicitBreakingValue<Model, int(dim)>)
+          if (model_EoM) {
+            explicit_breaking.gradient = [this](const Point<dim> &x,
+                                                const dealii::Vector<typename VectorType::value_type> &u) {
+              const auto g = model.raw_potential_gradient(x, u);
+              std::array<double, dim> out;
+              for (uint d = 0; d < dim; ++d)
+                out[d] = (double)g[d];
+              return out;
+            };
+            explicit_breaking.value = [this](const Point<dim> &x) { return (double)model.explicit_breaking(x); };
+          }
+        auto result =
+            get_EoM_point_with_potential(cell, solution, dof_handler, mapping, EoM_fun, postprocess, EoM_config,
+                                         EoM_minimum_guess, &potential_cache, local_field, explicit_breaking,
+                                         model_EoM ? EoM_previous_root : std::nullopt);
         if (result.potential) EoM_minimum_guess = result.potential->minimum;
+        // the last accepted root of the model's EoM, for the continuation of EoM_select = "minimum"; only from accepted
+        // states (needs_restart after a step, readouts), not from the trial iterates the extractors see
+        if (remember_root && model_EoM && result.accepted &&
+            (result.polish == EoMPolishStatus::interior || result.polish == EoMPolishStatus::face ||
+             result.polish == EoMPolishStatus::boundary))
+          EoM_previous_root = result.point;
         return result;
       }
 
@@ -473,7 +509,8 @@ namespace DiFfRG
        * @brief With a non-default `EoM_root_polish`: one row of `<run>_eom.csv` (the default
        * readout "primary"; `<run>_eom_<id>.csv` for other readouts) per output: the EoM point, the smoothed minimum and the distance
        * between them, the polish status (0 none, 1 interior, 2 face, 3 boundary, 4 fallback) and the smallest
-       * eigenvalue of the symmetric EoM-field Jacobian at the point (negative: not a minimum of that field).
+       * eigenvalue of the symmetric EoM-field Jacobian at the point (negative: not a minimum of that field); with
+       * `EoM_select` = "minimum" also whether the point is accepted and the seed it came from (EoMResult).
        */
       template <typename Id>
       void write_eom_diagnostics(OutputFrame<dim, VectorType> &data_out, const Id &id,
@@ -489,6 +526,19 @@ namespace DiFfRG
         table.value("shift", result.point.distance(result.smoothed_minimum));
         table.value("polish_status", static_cast<int>(result.polish));
         table.value("hessian_min_eigenvalue", result.hessian_min_eigenvalue);
+        if (EoM_config.select == Config::EoMConfig::Select::minimum) {
+          table.value("accepted", result.accepted ? 1 : 0);
+          table.value("candidate", result.candidate);
+        }
+      }
+
+      /// Whether a readout's EoM function is the model's own EoM: a def::ModelEoM (any type with `is_model_EoM`).
+      template <typename EoMFun> static constexpr bool marks_model_EoM(const EoMFun &)
+      {
+        if constexpr (requires { requires EoMFun::is_model_EoM; })
+          return true;
+        else
+          return false;
       }
 
       /// readouts() with the raw potential @p potential (or UnusedPotential) in the solution tuples.
@@ -502,9 +552,12 @@ namespace DiFfRG
             auto &&[id, EoMfun, outputter] = std::forward_as_tuple(std::forward<decltype(args)>(args)...);
             data_out.register_readout(id);
             auto cell = this->EoM_cell;
-            auto EoM_result = this->locate_EoM(cell, solution, EoMfun, [this](const auto &p, const auto &values) {
-              return this->model.EoM_postprocess(p, values);
-            });
+            // def::ModelEoM marks the model's own EoM (the default "primary" readout); see locate_EoM.
+            const bool model_EoM = marks_model_EoM(EoMfun);
+            auto EoM_result = this->locate_EoM(
+                cell, solution, EoMfun,
+                [this](const auto &p, const auto &values) { return this->model.EoM_postprocess(p, values); },
+                model_EoM, /*remember_root = */ model_EoM);
             const auto EoM = EoM_result.point;
             const auto readout_solution = this->derived().evaluate_at(EoM, cell, solution, potential);
 
@@ -541,7 +594,8 @@ namespace DiFfRG
         constexpr uint n_fe = Components::count_fe_functions();
         EoM = locate_EoM(
                   EoM_cell, solution, [&](const auto &p, const auto &values) { return model.EoM(p, values); },
-                  [&](const auto &p, const auto &values) { return model.EoM_postprocess(p, values); })
+                  [&](const auto &p, const auto &values) { return model.EoM_postprocess(p, values); },
+                  /*model_EoM = */ true)
                   .point;
         derived().prepare_point_evaluation(solution);
 
@@ -617,6 +671,9 @@ namespace DiFfRG
       CellIterator old_extractor_cell;
       const Config::EoMConfig EoM_config;
       mutable std::optional<Point<dim>> EoM_minimum_guess;
+      /// The last accepted polished root of the model's own EoM (locate_EoM with model_EoM), see
+      /// get_EoM_point_with_potential's previous_root.
+      mutable std::optional<Point<dim>> EoM_previous_root;
       /// Mesh-dependent half of the potential reconstructions, built once and reused; see PotentialSystemCache.
       mutable PotentialSystemCache<dim, NumberType> potential_cache;
       /// d(extractors)/d(dofs of extractor_dof_indices), from extract_with_jacobian().

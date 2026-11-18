@@ -437,6 +437,8 @@ This is a DiFfRG simulation. You can pass the following optional parameters to t
            {"raw_potential_mass_hessian_jump_threshold",
             Config::EoMConfig::default_raw_potential_mass_hessian_jump_threshold},
            {"EoM_root_polish", "1d"},
+           {"EoM_select", "lowest"},
+           {"EoM_fallback", "smoothed"},
 
            {"grid", {{"x_grid", "0:0.1:1"}, {"y_grid", "0:0.1:1"}, {"z_grid", "0:0.1:1"}, {"refine", 0}}},
            {"adaptivity",

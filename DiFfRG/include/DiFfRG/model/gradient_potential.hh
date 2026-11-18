@@ -58,10 +58,11 @@
  * | diffusion_flux | \f$w_i\,[\mathcal F(U_a, U_{ab}) - \mathcal F(U_a, 0)]\,e_i\f$ (only if `potential_curvature_active()`), plus the damping flux of the map |
  * | evaluate_batch | as flux and diffusion_flux, through the model's `potential_flux_batch` if it has one, else per point |
  * | wave_speed_blocks | one block per gradient field, all other FE functions in one further block |
- * | abs_tolerances | \f$\max(\mathrm{atol}, \epsilon\cdot\f$`tolerance_scale`\f$)\f$ per gradient field, \f$\epsilon\f$ = `field_rel_tol` (0: uniform atol) |
+ * | abs_tolerances | \f$\max(\mathrm{atol}, \epsilon\cdot\f$`tolerance_scale`\f$)\f$ per gradient field, \f$\epsilon\f$ = `field_rel_tol` (0: uniform atol); for a passive potential value see below |
+ * | add_passive_potential_source | the source of an opt-in passive potential value \f$U\f$ (below), called by evaluate_batch |
  * | needs_restart | only for maps with `update` (PolarInvariants): refreshes the map's numerical state, never restarts |
  * | raw_potential_gradient | \f$\partial_{x^i} U\f$ in the grid coordinates (`potential_gradient` of the map), for the reconstructed potential |
- * | EoM | the same: the EoM point is the minimum of \f$U\f$. A model with explicit symmetry breaking shadows it |
+ * | EoM | the same minus \f$\partial_{x^i} J\f$ of the `explicit_breaking_gradient` hook, if the model has one: the EoM point is the minimum of \f$U - J\f$ |
  * | floored_state | the state with floored propagator gaps (below), for the model to hand to its kernels |
  *
  * The split puts the curvature-free part of \f$\mathcal F\f$ into the hyperbolic flux, with its wave speed, and the
@@ -80,6 +81,8 @@
  * | `template <typename NT, typename Batch> void potential_curvature_flux_batch(std::vector<NT> &D, const std::vector<FV::InvariantState<dim, NT>> &states, const Batch &batch) const` | difference of two potential_flux_batch | the curvature part at all states at once |
  * | `double gap_floor_k2() const` | \f$k^2\f$ of def::fRG (`get_k()`) | the scale \f$k^2\f$ of the gap floor |
  * | `std::array<double, n_invariants> gap_floor_shift() const` | 0 | static mass shifts \f$\delta_a\f$ of the gaps, \f$q_\ast + U_a - \delta_a\f$ (gap_floor.hh), e.g. \f$\mu^2\f$ of a chemical potential |
+ * | `std::array<double, dim> explicit_breaking_gradient(const Point<dim> &x) const` | 0 | \f$\partial_{x^i} J\f$ in the grid coordinates of an explicit breaking \f$J(x)\f$ kept out of the flowing potential: EoM \f$= \partial_{x^i} U - \partial_{x^i} J\f$ |
+ * | `double explicit_breaking(const Point<dim> &x) const` | none | the value \f$J(x)\f$ of the same breaking (needs `explicit_breaking_gradient`, and must be consistent with it). With it the smoothed potential of the EoM search is \f$U\f$ reconstructed from raw_potential_gradient minus the exact \f$J\f$ at its support points, instead of a fit to \f$\partial U - \partial J\f$ (EoMExplicitBreaking in eom.hh). Define it when \f$\partial J\f$ is singular on the grid, e.g. \f$J = c\sqrt{2r(1-s)}\f$ on FV::PolarInvariants; without it nothing changes |
  *
  * The curvature hooks let a model take the difference inside its integrand (less cancellation) or treat points
  * where only the full flux is singular separately.
@@ -107,10 +110,31 @@
  * \delta_a\f$, e.g. with a chemical potential of a U(1) inside multiplet \f$a\f$ (\f$\delta_a = \mu^2\f$), returns the
  * \f$\delta_a\f$ from `gap_floor_shift()`; the floor then acts on the shifted gaps.
  *
+ * ### Passive potential value (opt-in)
+ * The scheme evolves only \f$\nabla U\f$; values of \f$U\f$ (the pressure, competing minima) otherwise come from a path
+ * integral of the fields, which carries their truncation curl. A model that adds one more FE function for \f$U\f$ itself
+ * and declares its index,
+ * @code
+ * using Components = ComponentDescriptor<FEFunctionDescriptor<Scalar<"v">, Scalar<"w">, Scalar<"U">>>;
+ * static constexpr size_t passive_potential_component = Components::FEFunction_Descriptor{}("U");
+ * @endcode
+ * gets \f$\partial_t U = -\mathcal F\f$ on that component: no flux, source \f$+\mathcal F\f$ (DiFfRG's sign) at the
+ * state the cell's gradient fields reconstruct, i.e. the same \f$\mathcal F(U_a, U_{ab})\f$ as the flow of the fields
+ * (only \f$\mathcal F(U_a, 0)\f$ while `potential_curvature_active()` is false). The value is passive: the gradient
+ * fields never see it, so all their readouts are unchanged. Use the overload of gradient_initial_condition with
+ * \f$U_\Lambda\f$ (or write it yourself) for its initial value. It is added in evaluate_batch, so it needs batched AD
+ * jacobians (def::AD), and a model that shadows evaluate_batch must call add_passive_potential_source(out, batch).
+ * By default the component carries no weight in the time-step error test (absolute tolerance \f$10^{100}\f$); it is
+ * integrated with the steps the gradient fields choose. IDA's error norm is an RMS over all dofs, so the extra dofs
+ * still loosen the fields' effective tolerance by \f$\sqrt{n_\text{all}/n_\text{fields}}\f$: the fields agree with a run
+ * without the component to the time-stepping tolerance, not bitwise (tests/discretization/FV/regression/
+ * invariant_kt_2D.cc). `/discretization/invariant_coordinates/passive_potential_atol` > 0 puts the component under
+ * error control with that tolerance.
+ *
  * ### Parameters
  * The ConfigTree constructor builds the map from the json (see invariant_coordinates.hh) and reads
- * `/discretization/invariant_coordinates/field_rel_tol` (default 0) and `/discretization/gap_floor/` (GapFloor,
- * default off).
+ * `/discretization/invariant_coordinates/field_rel_tol` (default 0), `.../passive_potential_atol` (default 0: not
+ * error-controlled) and `/discretization/gap_floor/` (GapFloor, default off).
  */
 // clang-format on
 
@@ -152,6 +176,9 @@ namespace DiFfRG
       static constexpr int n_invariants = Map::dim;
       static constexpr size_t n_fe_functions = Components::count_fe_functions(0);
 
+      /// Whether the model carries a passive potential value (`passive_potential_component`), see gradient_potential.hh.
+      static constexpr bool has_passive_potential() { return requires { Model::passive_potential_component; }; }
+
       /// The FE function indices of the gradient fields, in axis order.
       static constexpr std::array<unsigned int, n_invariants> field_indices()
       {
@@ -161,8 +188,9 @@ namespace DiFfRG
       /// From a configured map, the relative tolerance of the gradient fields (0: uniform tolerance) and a gap floor
       /// (default: off).
       explicit GradientPotential(const Map &coordinates, const double field_rel_tol = 0.,
-                                 const GapFloor &gap_floor = GapFloor())
-          : m_coordinates(coordinates), m_field_rel_tol(field_rel_tol), m_gap_floor(gap_floor)
+                                 const GapFloor &gap_floor = GapFloor(), const double passive_potential_atol = 0.)
+          : m_coordinates(coordinates), m_field_rel_tol(field_rel_tol), m_gap_floor(gap_floor),
+            m_passive_potential_atol(passive_potential_atol)
       {
       }
 
@@ -170,7 +198,8 @@ namespace DiFfRG
       explicit GradientPotential(const ConfigTree &json)
           : m_coordinates(json),
             m_field_rel_tol(json.get_double("/discretization/invariant_coordinates/field_rel_tol", 0.)),
-            m_gap_floor(json)
+            m_gap_floor(json),
+            m_passive_potential_atol(json.get_double("/discretization/invariant_coordinates/passive_potential_atol", 0.))
       {
       }
 
@@ -278,6 +307,74 @@ namespace DiFfRG
           values[idx[i]] = u[i];
       }
 
+      /**
+       * @brief As above, and the passive potential value \f$U = U_\Lambda(\sum_a\rho_a)\f$ (if the model has one);
+       * @p U is the potential belonging to @p f = \f$U'\f$.
+       */
+      template <typename Vector, typename F, typename G>
+      void gradient_initial_condition(const Point<n_invariants> &x, Vector &values, const F &f, const G &U) const
+      {
+        gradient_initial_condition(x, values, f);
+        if constexpr (has_passive_potential()) {
+          const auto st = m_coordinates.template values<double>(x, m_coordinates.initial_fields(x, f));
+          double rho = 0.;
+          for (int a = 0; a < n_invariants; ++a)
+            rho += st.rho[a];
+          values[Model::passive_potential_component] = U(rho);
+        }
+      }
+
+      /**
+       * @brief Adds the source \f$+\mathcal F\f$ of the passive potential value (gradient_potential.hh) to @p out, if the
+       * model has one and the source is requested; evaluate_batch calls it.
+       */
+      template <typename Out, typename Batch> void add_passive_potential_source(Out &out, const Batch &batch) const
+      {
+        if constexpr (has_passive_potential()) {
+          static_assert(DiFfRG::internal::has_batch_ad_jacobians<Model>,
+                        "GradientPotential: the passive potential value is added in evaluate_batch and needs batched "
+                        "AD jacobians (def::AD).");
+          constexpr Term available = DiFfRG::internal::batch_terms<Batch>();
+          if constexpr (DiFfRG::internal::contains(available, Term::source)) {
+            if (!out.requested(Term::source)) return;
+            using NT = typename Batch::number_type;
+            constexpr auto idx = field_indices();
+            const size_t n = batch.size();
+            const bool curvature = asImp().potential_curvature_active();
+            std::vector<FV::InvariantState<n_invariants, NT>> states(n);
+            tbb::parallel_for(size_t(0), n, [&](const size_t i) {
+              FV::InvariantFields<n_invariants, NT> f;
+              for (int c = 0; c < n_invariants; ++c)
+                f[c] = batch.values(idx[c])[i];
+              if constexpr (Batch::has_derivatives) {
+                if (curvature) {
+                  FV::InvariantFieldGradients<n_invariants, NT> g;
+                  for (int c = 0; c < n_invariants; ++c)
+                    for (int d = 0; d < n_invariants; ++d)
+                      g[c][d] = batch.derivatives(idx[c], d)[i];
+                  states[i] = m_coordinates.template state<NT>(batch.x(i), f, g);
+                  return;
+                }
+              }
+              states[i] = m_coordinates.template values<NT>(batch.x(i), f);
+            });
+            std::vector<NT> J(n, NT(0.));
+            constexpr bool batched = requires(const Model &m, std::vector<NT> &F,
+                                              const std::vector<FV::InvariantState<n_invariants, NT>> &s,
+                                              const Batch &b) { m.potential_flux_batch(F, s, b); };
+            if constexpr (batched)
+              asImp().potential_flux_batch(J, states, batch);
+            else
+              DiFfRG::internal::for_each_point(batch, [&](const size_t i, const auto &x, const auto &sol) {
+                J[i] = asImp().potential_flux(states[i], x, sol);
+              });
+            auto col = out.source(Model::passive_potential_component);
+            for (size_t i = 0; i < n; ++i)
+              col[i] += J[i];
+          }
+        }
+      }
+
       /// The flux, see gradient_potential.hh.
       template <int dim, typename NT, typename Solutions, size_t n_fe>
       void flux(std::array<Tensor<1, dim, NT>, n_fe> &F, const Point<dim> &x, const Solutions &sol) const
@@ -329,9 +426,10 @@ namespace DiFfRG
         constexpr bool batched =
             requires(const Model &m, std::vector<NT> &F, const std::vector<FV::InvariantState<n_invariants, NT>> &s,
                      const Batch &b) { m.potential_flux_batch(F, s, b); };
-        if constexpr (!batched)
+        if constexpr (!batched) {
           Base::evaluate_batch(out, batch);
-        else {
+          add_passive_potential_source(out, batch);
+        } else {
           constexpr Term available = DiFfRG::internal::batch_terms<Batch>();
           constexpr auto idx = field_indices();
           const size_t n = batch.size();
@@ -403,6 +501,7 @@ namespace DiFfRG
                     out.diffusion_flux(idx[c], d)[i] = D[c][d];
               });
             }
+          add_passive_potential_source(out, batch);
         }
       }
 
@@ -421,9 +520,18 @@ namespace DiFfRG
        * does not flow in the LPA): a model that defines `std::array<double, dim> explicit_breaking_gradient(const
        * Point<dim> &x) const` returning \f$\partial_{x^i} J\f$ in the grid coordinates shifts the EoM by it; without it,
        * \f$J = 0\f$. On FV::SigmaInvariants \f$\partial_{\sigma_a}(c_a\sigma_a) = c_a\f$ is a constant.
+       *
+       * A model that also defines `double explicit_breaking(const Point<dim> &x) const` returning \f$J\f$ itself has
+       * the smoothed potential of the EoM search built as \f$U\f$ (from raw_potential_gradient) minus the exact
+       * \f$J\f$ at the support points (EoMExplicitBreaking), which a singular \f$\partial_{x^i} J\f$ needs: e.g.
+       * \f$\partial_r\,c\sqrt{2r(1-s)} \sim r^{-1/2}\f$ on FV::PolarInvariants, which the cell-wise linear model of the
+       * EoM field of an FV solution misses in the first \f$r\f$ cell. The root polish keeps using this field.
        */
       template <int dim, typename Vector> std::array<double, dim> EoM(const Point<dim> &x, const Vector &u) const
       {
+        static_assert(!requires(const Model &m) { m.explicit_breaking(x); } ||
+                          requires(const Model &m) { m.explicit_breaking_gradient(x); },
+                      "GradientPotential: explicit_breaking (the value J) needs explicit_breaking_gradient.");
         auto g = raw_potential_gradient(x, u);
         if constexpr (requires(const Model &m) { m.explicit_breaking_gradient(x); }) {
           const auto J = asImp().explicit_breaking_gradient(x);
@@ -442,11 +550,13 @@ namespace DiFfRG
           blocks[idx[i]] = i;
       }
 
-      /// Per-dof absolute tolerances of the gradient fields, see gradient_potential.hh.
+      /// Per-dof absolute tolerances of the gradient fields and of the passive potential value, see gradient_potential.hh.
       template <int dim, typename Solution, size_t n>
       void abs_tolerances(std::array<double, n> &atol, const Point<dim> &x, const Solution &sol, const double abs_tol,
                           const double /*rel_tol*/) const
       {
+        if constexpr (has_passive_potential())
+          atol[Model::passive_potential_component] = m_passive_potential_atol > 0. ? m_passive_potential_atol : 1e100;
         if (!(m_field_rel_tol > 0.)) return;
         const auto f = gradient_fields<double>(get<"fe_functions">(sol));
         constexpr auto idx = field_indices();
@@ -477,6 +587,7 @@ namespace DiFfRG
       Map m_coordinates;
       double m_field_rel_tol;
       GapFloor m_gap_floor;
+      double m_passive_potential_atol;
     };
   } // namespace def
 } // namespace DiFfRG

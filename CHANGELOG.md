@@ -158,6 +158,28 @@
   semidefinite Jacobian, constrained minima on domain boundaries, and upward jumps across faces; under KT on the
   readout reconstruction, so the readouts satisfy their EoM exactly. It writes `<run>_eom.csv` (point, smoothed
   minimum, status, smallest Hessian eigenvalue). Default unchanged ("1d").
+  `/discretization/EoM_fallback` = `"grid"` (opt-in; default `"smoothed"`, needs `EoM_root_polish` = `"all"`): when no
+  root is accepted, polish from the cell centre of lowest potential integrated from the EoM field along the grid lines
+  (on the polar map: along each ray from the origin, the search of the 2D_potential productionV1 model) and keep that
+  cell centre if this polish falls back too, instead of the smoothed minimum (which carries the global fit of the
+  discrete curl and can sit several cells off, e.g. next to the origin). `EoMResult::candidate` 200 marks it.
+  A face root lies on two cells; the EoM cell (extractors, readouts) is the upper one, where the normal component
+  F_d >= 0, instead of whichever a point lookup returns (in practice the lower one, F_d < 0: at a condensed minimum
+  next to a flat band this gave a negative Goldstone curvature U_c - mu^2 ~ -k^2 in the readouts and extractors).
+  `/discretization/EoM_select` = `"minimum"` (opt-in; default `"lowest"`) accepts only actual minima of the EoM
+  field: if the polish of the global smoothed minimum falls back (e.g. at a saddle of a flat, convex interior), the
+  other local minima of the smoothed potential are polished and the accepted root with the lowest potential is
+  taken; eom.csv gains `accepted` and `candidate`. Needs `EoM_root_polish` = `"all"`.
+  Optional model hook `double explicit_breaking(const Point<dim> &x) const`: the value \(J(x)\) of an explicit
+  breaking with EoM \(= \) `raw_potential_gradient` \(- \nabla J\) (`def::GradientPotential`: next to
+  `explicit_breaking_gradient`). With it the smoothed potential of the EoM search is \(U\) reconstructed from
+  `raw_potential_gradient` minus the exact \(J\) at its support points (`EoMExplicitBreaking`, eom.hh) instead of a
+  fit to the EoM field. This removes the bias of a singular \(\nabla J\) on FV data (\(J = c\sqrt{2r(1-s)}\) on the
+  polar map: valleys lifted by \(\sim 0.4\,c\sqrt{\Delta r}\) relative to \(r = 0\), so that wells shallower than
+  that were lost to the origin). The root polish is unchanged; without the hook nothing changes.
+  The assemblers apply it to the extractors' EoM search and to readouts whose `eom_fun` is `def::ModelEoM{model}`
+  (new; the default `readouts_multiple` now passes it for `"primary"`). A model that overrides `readouts_multiple`
+  with a lambda calling `EoM()` keeps the old search for that readout; pass `def::ModelEoM{*this}` to opt in.
 - Flow snapshots and restarts. `/timestepping/snapshots/k` (or `/t`) makes a run write its complete
   state, including the full parameter tree, at those RG scales to `<run>_snapshot_<nnn>.h5`, and
   `--restart <file>` makes a later run continue from such a snapshot instead of starting at Λ. A
@@ -279,6 +301,13 @@
 - `hdf5lib`'s `Group` gains `has_attribute`, `delete_attribute` and `overwrite_attribute`. The
   last is deliberately separate from `write_attribute`, which still fails on a name that is
   already taken -- for most attributes a second write is a bug, and that throw is what catches it.
+
+- EoM polish (`EoM_root_polish = "all"`): face candidates (upward kinks) must have a positive semidefinite tangential
+  Jacobian on both sides, so saddles along a face are no longer accepted; the semidefiniteness tolerance of all
+  candidates is relative to the largest matrix entry. With `EoM_select = "minimum"` the assemblers pass the last
+  accepted root of the model's EoM, which is polished as well and competes on the guard's potential ranking
+  (continuation; `EoMResult::candidate` = 100). Default runs without the guard change only where a saddle face
+  candidate was accepted before.
 
 ### Removed
 

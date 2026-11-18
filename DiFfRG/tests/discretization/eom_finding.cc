@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -1664,7 +1666,12 @@ namespace
 {
   /// get_EoM_point_with_potential on an FV source of @p model, with EoM_root_polish = all and an optional field.
   template <int dim, typename Model>
-  auto polish_with_model(const Model &model, const EoMLocalField<dim> &field = {})
+  auto polish_with_model(const Model &model, const EoMLocalField<dim> &field = {},
+                         const Config::EoMConfig::Select select = Config::EoMConfig::Select::lowest,
+                         const std::optional<Point<dim>> &initial_guess = std::nullopt,
+                         const std::optional<Point<dim>> &previous_root = std::nullopt,
+                         Point<dim> *EoM_cell_center = nullptr,
+                         const Config::EoMConfig::Fallback fallback = Config::EoMConfig::Fallback::smoothed)
   {
     using Discretization = FV::Discretization<typename Model::Components, RectangularMesh<dim>, double>;
     setup_logger();
@@ -1677,11 +1684,15 @@ namespace
     auto EoM_cell = dof_handler.begin_active();
     auto config = Config::EoMConfig(json);
     config.root_polish = Config::EoMConfig::RootPolish::all;
-    return get_EoM_point_with_potential(
+    config.select = select;
+    config.fallback = fallback;
+    auto result = get_EoM_point_with_potential(
         EoM_cell, initial_condition.spatial_data(), dof_handler, discretization.get_mapping(),
         [&](const auto &p, const auto &values) { return model.EoM(p, values); },
-        [&](const auto &p, const auto &) { return p; }, config, std::optional<Point<dim>>{},
-        static_cast<DiFfRG::internal::PotentialSystemCache<dim, double> *>(nullptr), field);
+        [&](const auto &p, const auto &) { return p; }, config, initial_guess,
+        static_cast<DiFfRG::internal::PotentialSystemCache<dim, double> *>(nullptr), field, {}, previous_root);
+    if (EoM_cell_center) *EoM_cell_center = EoM_cell->center();
+    return result;
   }
 
   using Cell2 = typename dealii::DoFHandler<2>::active_cell_iterator;
@@ -1729,11 +1740,15 @@ TEST_CASE("nD root polish finds the minimum at a kink, on a boundary, and falls 
     const EoMLocalField<dim> field = [&](const Cell2 &cell, const Point<dim> &x) {
       return std::array<double, dim>{{cell->center()[0] < 0.5 ? -1. : 2., 3. * (x[1] - b)}};
     };
-    const auto result = polish_with_model<dim>(model, field);
+    Point<dim> cell_center;
+    const auto result = polish_with_model<dim>(model, field, Config::EoMConfig::Select::lowest, std::nullopt,
+                                               std::nullopt, &cell_center);
     CAPTURE(result.point[0], result.point[1]);
     CHECK(result.polish == EoMPolishStatus::face);
     CHECK(result.point[0] == Catch::Approx(0.5).margin(1e-12));
     CHECK(result.point[1] == Catch::Approx(b).margin(1e-9));
+    // the EoM cell is the upper one (F_0 >= 0), not whichever a point lookup on the face returns
+    CHECK(cell_center[0] > 0.5);
   }
   SECTION("kink inside a cell: a plateau with slope -1 meets a steep wall at x_0 = 0.47")
   {
@@ -1768,6 +1783,31 @@ TEST_CASE("nD root polish finds the minimum at a kink, on a boundary, and falls 
     CHECK(result.polish == EoMPolishStatus::fallback);
     CHECK(distance(result.point, result.smoothed_minimum) == 0.);
   }
+  SECTION("root next to a singular face, started on the face (polar map with c sigma, s -> 1)")
+  {
+    // The EoM field of Omega = U - c sigma - mu^2 rho_c on the polar map, x = (r, s), sigma = sqrt(2 r (1 - s)) +
+    // 1e-14 (as QMIsospin at large mu_I): F_s ~ c r / sigma is ~1e12 on the face s = 1, where the smoothed minimum lies,
+    // and the root is a quarter cell inside: the polish must find it from a start on the face. (A finite difference
+    // towards the cell centre was tried for the QMI readout failures on 2026-11-17: no gain there, and it made the
+    // per-step EoM search of the polar map crawl; reverted.)
+    const ModelAffineEoM<dim> on_face(Point<dim>(0.55, 1.0), {{{3., 0.}, {0., 3.}}});
+    const double c = 0.05, mu2 = 1., r0 = 0.55, s0 = 0.975;
+    const double sigma0 = std::sqrt(2. * r0 * (1. - s0));
+    const double w0 = mu2 - c / sigma0, a0 = mu2 * s0 + c * (1. - s0) / sigma0;
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      const double r = x[0], s = x[1];
+      const double sigma = std::sqrt(2. * std::max(r, 0.) * std::max(1. - s, 0.)) + 1e-14;
+      return std::array<double, dim>{
+          {a0 + 3. * (r - r0) - c * (1. - s) / sigma - mu2 * s, r * w0 + c * r / sigma - mu2 * r}};
+    };
+    const auto result = polish_with_model<dim>(on_face, field);
+    CAPTURE(result.point[0], result.point[1], result.smoothed_minimum[0], result.smoothed_minimum[1]);
+    REQUIRE(result.smoothed_minimum[1] == Catch::Approx(1.).margin(1e-12));
+    CHECK(result.polish == EoMPolishStatus::interior);
+    CHECK(result.point[0] == Catch::Approx(r0).margin(1e-8));
+    CHECK(result.point[1] == Catch::Approx(s0).margin(1e-8));
+    CHECK(result.hessian_min_eigenvalue > 0.);
+  }
   SECTION("indefinite root rejected: a saddle F = (x_0 - 0.5, -(x_1 - 0.5)) has no acceptable interior candidate")
   {
     const ModelAffineEoM<dim> centred(Point<dim>(0.5, 0.5), {{{3., 0.}, {0., 3.}}});
@@ -1776,5 +1816,643 @@ TEST_CASE("nD root polish finds the minimum at a kink, on a boundary, and falls 
     };
     const auto result = polish_with_model<dim>(centred, field);
     CHECK(result.polish != EoMPolishStatus::interior);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// EoM_select = "minimum": accept only actual minima of the EoM field
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace
+{
+  /// u = grad V, V = a (x_0 - 0.25)^2 (x_0 - 0.75)^2 + tilt x_0 + 3/2 (x_1 - 0.5)^2: two wells in x_0, the left one
+  /// lower for tilt > 0.
+  class ModelDoubleWellEoM : public def::AbstractModel<ModelDoubleWellEoM, typename Testing::compFactory<2>::value>,
+                             public def::Time,
+                             public def::NoNumFlux<ModelDoubleWellEoM>,
+                             public def::FlowBoundaries<ModelDoubleWellEoM>,
+                             public def::AD<ModelDoubleWellEoM>
+  {
+  public:
+    ModelDoubleWellEoM(const double a, const double tilt) : a(a), tilt(tilt) {}
+
+    template <typename Vector> void initial_condition(const Point<2> &pos, Vector &values) const
+    {
+      const double x = pos[0];
+      values[0] = 2. * a * (x - 0.25) * (x - 0.75) * (2. * x - 1.) + tilt;
+      values[1] = 3. * (pos[1] - 0.5);
+    }
+
+    template <typename Vector> std::array<double, 2> EoM(const Point<2> &, const Vector &values) const
+    {
+      return {{values[0], values[1]}};
+    }
+
+  private:
+    const double a, tilt;
+  };
+} // namespace
+
+TEST_CASE("EoM_select keys are parsed and validated", "[discretization][EoM][select][configuration]")
+{
+  auto json = make_json(0);
+  CHECK(Config::EoMConfig(json).select == Config::EoMConfig::Select::lowest);
+  json().as_object()["discretization"].as_object()["EoM_select"] = "minimum";
+  CHECK_THROWS(Config::EoMConfig(json)); // needs EoM_root_polish = "all"
+  json().as_object()["discretization"].as_object()["EoM_root_polish"] = "all";
+  CHECK(Config::EoMConfig(json).select == Config::EoMConfig::Select::minimum);
+  json().as_object()["discretization"].as_object()["EoM_select"] = "best";
+  CHECK_THROWS(Config::EoMConfig(json));
+}
+
+TEST_CASE("EoM_select = minimum is the identity when the global minimum polishes to a root",
+          "[discretization][EoM][select][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  const ModelAffineEoM<dim> model(Point<dim>(0.437, 0.583), {{{4., 1.25}, {1.25, 3.}}});
+  const auto lowest = polish_with_model<dim>(model);
+  const auto minimum = polish_with_model<dim>(model, {}, Config::EoMConfig::Select::minimum, Point<dim>(0.8, 0.2));
+  CHECK(minimum.polish == EoMPolishStatus::interior);
+  CHECK(minimum.accepted);
+  CHECK(minimum.candidate == 0);
+  CHECK(minimum.point == lowest.point);
+  CHECK(minimum.hessian_min_eigenvalue == lowest.hessian_min_eigenvalue);
+}
+
+TEST_CASE("EoM_select = minimum leaves a fallback for an accepted root elsewhere",
+          "[discretization][EoM][select][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  using Select = Config::EoMConfig::Select;
+
+  SECTION("another local minimum of the smoothed potential")
+  {
+    // two wells at x_0 ~ 0.25 (lower) and ~ 0.75; the polish field around the lower one has no root
+    const ModelDoubleWellEoM model(40., 0.05);
+    ModelDoubleWellEoM truth(40., 0.05);
+    const EoMLocalField<dim> field = [&](const Cell2 &cell, const Point<dim> &x) {
+      if (cell->center()[0] < 0.5) return std::array<double, dim>{{-1., -1.}};
+      std::array<double, dim> u;
+      truth.initial_condition(x, u);
+      return u;
+    };
+    const auto minimum = polish_with_model<dim>(model, field, Select::minimum);
+    CAPTURE(minimum.point[0], minimum.point[1], minimum.smoothed_minimum[0], minimum.candidate);
+    CHECK(minimum.smoothed_minimum[0] < 0.5);
+    CHECK(minimum.accepted);
+    CHECK(minimum.candidate > 0);
+    CHECK(minimum.point[0] > 0.5);
+    std::array<double, dim> u;
+    truth.initial_condition(minimum.point, u);
+    CHECK(std::abs(u[0]) < 1e-8);
+    CHECK(std::abs(u[1]) < 1e-8);
+  }
+  SECTION("nothing acceptable: the fallback is kept and marked")
+  {
+    const ModelAffineEoM<dim> model(Point<dim>(0.5, 0.5), {{{3., 0.}, {0., 3.}}});
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &) {
+      return std::array<double, dim>{{-1., -1.}}; // would leave through the upper corner, far from every seed
+    };
+    const auto lowest = polish_with_model<dim>(model, field, Select::lowest);
+    const auto minimum = polish_with_model<dim>(model, field, Select::minimum);
+    CHECK(minimum.polish == EoMPolishStatus::fallback);
+    CHECK_FALSE(minimum.accepted);
+    CHECK(minimum.candidate == -1);
+    CHECK(minimum.point == lowest.point);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Explicit breaking J subtracted exactly in the smoothed potential (EoMExplicitBreaking)
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace
+{
+  /**
+   * u = grad U on a polar-like grid x = (r, s), with the EoM field grad(U - J), J = c sigma + mu2 r s,
+   * sigma = sqrt(2 r (1 - s)) (the QMIsospin breaking). U is chosen such that
+   *   Omega = U - J = lam/2 r^2 - lam r0 r + kappa r (1 - s) - c sigma,   kappa = c / sigma0, sigma0^2 = 2 r0 (1 - s0),
+   * which vanishes at r = 0 and has its only minimum at (r0, s0), of depth lam r0^2 / 2 + c sigma0 / 2: along the
+   * valley sigma = sigma0, Omega = lam/2 (r - r0)^2 - depth. U is quadratic, so the cell-wise linear model of grad U
+   * is exact and every error of the smoothed potential comes from J.
+   */
+  class ModelPolarBreaking : public def::AbstractModel<ModelPolarBreaking, typename Testing::compFactory<2>::value>,
+                             public def::Time,
+                             public def::NoNumFlux<ModelPolarBreaking>,
+                             public def::FlowBoundaries<ModelPolarBreaking>,
+                             public def::AD<ModelPolarBreaking>
+  {
+  public:
+    static constexpr double c = 2.5e-3, mu2 = 0.03, r0 = 0.003, s0 = 0.99;
+
+    explicit ModelPolarBreaking(const double depth)
+        : sigma0(std::sqrt(2. * r0 * (1. - s0))), kappa(c / sigma0), lam(2. * (depth - 0.5 * c * sigma0) / (r0 * r0))
+    {
+    }
+
+    template <typename Vector> void initial_condition(const Point<2> &x, Vector &values) const
+    {
+      const double r = x[0], s = x[1];
+      values[0] = lam * (r - r0) + kappa * (1. - s) + mu2 * s;
+      values[1] = (mu2 - kappa) * r;
+    }
+
+    std::array<double, 2> explicit_breaking_gradient(const Point<2> &x) const
+    {
+      const double r = std::max(x[0], 0.), s = x[1];
+      const double sigma = std::sqrt(2. * r * std::max(1. - s, 0.)) + 1e-14;
+      return {{c * (1. - s) / sigma + mu2 * s, -c * r / sigma + mu2 * r}};
+    }
+
+    double explicit_breaking(const Point<2> &x) const
+    {
+      const double r = std::max(x[0], 0.), s = x[1];
+      return c * std::sqrt(2. * r * std::max(1. - s, 0.)) + mu2 * r * s;
+    }
+
+    template <typename Vector> std::array<double, 2> EoM(const Point<2> &x, const Vector &values) const
+    {
+      const auto J = explicit_breaking_gradient(x);
+      return {{values[0] - J[0], values[1] - J[1]}};
+    }
+
+    double Omega(const Point<2> &x) const
+    {
+      const double r = x[0], s = x[1];
+      return 0.5 * lam * r * r - lam * r0 * r + kappa * r * (1. - s) - c * std::sqrt(2. * r * std::max(1. - s, 0.));
+    }
+
+    const double sigma0, kappa, lam;
+  };
+
+  /// u = H (x - m) + j with the EoM field u - j: a linear J = j . x.
+  class ModelLinearBreaking : public def::AbstractModel<ModelLinearBreaking, typename Testing::compFactory<2>::value>,
+                              public def::Time,
+                              public def::NoNumFlux<ModelLinearBreaking>,
+                              public def::FlowBoundaries<ModelLinearBreaking>,
+                              public def::AD<ModelLinearBreaking>
+  {
+  public:
+    static constexpr std::array<double, 2> m{{0.437, 0.583}}, j{{0.31, -0.17}};
+
+    template <typename Vector> void initial_condition(const Point<2> &x, Vector &values) const
+    {
+      values[0] = 4. * (x[0] - m[0]) + 1.25 * (x[1] - m[1]) + j[0];
+      values[1] = 1.25 * (x[0] - m[0]) + 3. * (x[1] - m[1]) + j[1];
+    }
+
+    double explicit_breaking(const Point<2> &x) const { return j[0] * x[0] + j[1] * x[1]; }
+
+    template <typename Vector> std::array<double, 2> EoM(const Point<2> &, const Vector &values) const
+    {
+      return {{values[0] - j[0], values[1] - j[1]}};
+    }
+  };
+
+  enum class Breaking { omitted, empty, exact };
+
+  /// What eom_with_breaking keeps of an EoMResult (whose potential does not outlive the mesh).
+  struct BreakingOutcome {
+    Point<2> point, smoothed_minimum;
+    EoMPolishStatus polish;
+    bool accepted;
+    int candidate;
+    /// The smoothed potential at the probe points.
+    std::vector<double> V;
+  };
+
+  /// get_EoM_point_with_potential on an FV source of @p model on the grid of @p json, EoM_root_polish = all.
+  /// Breaking::exact passes the model's raw_potential_gradient and explicit_breaking, as the assemblers do.
+  template <typename Model>
+  BreakingOutcome eom_with_breaking(const Model &model, const ConfigTree &json, const Breaking breaking,
+                                    const Config::EoMConfig::Select select = Config::EoMConfig::Select::lowest,
+                                    const std::vector<Point<2>> &probes = {})
+  {
+    constexpr int dim = 2;
+    using Discretization = FV::Discretization<typename Model::Components, RectangularMesh<dim>, double>;
+    setup_logger();
+    RectangularMesh<dim> mesh{Config::ConfigurationMesh<dim>(json)};
+    Discretization discretization(mesh, json);
+    FE::FlowingVariables initial_condition(discretization);
+    initial_condition.interpolate(model);
+    const auto &dof_handler = discretization.get_dof_handler();
+    auto EoM_cell = dof_handler.begin_active();
+    auto config = Config::EoMConfig(json);
+    config.root_polish = Config::EoMConfig::RootPolish::all;
+    config.select = select;
+    const auto EoM = [&](const auto &p, const auto &values) { return model.EoM(p, values); };
+    const auto identity = [&](const auto &p, const auto &) { return p; };
+    auto *const no_cache = static_cast<DiFfRG::internal::PotentialSystemCache<dim, double> *>(nullptr);
+    const auto outcome = [&](const auto &result) {
+      BreakingOutcome out{result.point, result.smoothed_minimum, result.polish, result.accepted, result.candidate, {}};
+      dealii::Functions::FEFieldFunction<dim, dealii::Vector<double>> V(*result.potential->dof_handler,
+                                                                        result.potential->values);
+      for (const auto &x : probes)
+        out.V.push_back(V.value(x));
+      return out;
+    };
+    if (breaking == Breaking::omitted)
+      return outcome(get_EoM_point_with_potential(EoM_cell, initial_condition.spatial_data(), dof_handler,
+                                                  discretization.get_mapping(), EoM, identity, config,
+                                                  std::optional<Point<dim>>{}, no_cache));
+    EoMExplicitBreaking<dim, double> split;
+    if (breaking == Breaking::exact) {
+      if constexpr (requires(const Point<dim> &p) { model.explicit_breaking(p); }) {
+        split.gradient = [&](const Point<dim> &p, const dealii::Vector<double> &values) {
+          return model.raw_potential_gradient(p, values);
+        };
+        split.value = [&](const Point<dim> &p) { return model.explicit_breaking(p); };
+      } else
+        throw std::logic_error("Breaking::exact needs a model with explicit_breaking");
+    }
+    return outcome(get_EoM_point_with_potential(EoM_cell, initial_condition.spatial_data(), dof_handler,
+                                                discretization.get_mapping(), EoM, identity, config,
+                                                std::optional<Point<dim>>{}, no_cache, EoMLocalField<dim>{}, split));
+  }
+
+  /// The grid of the QMIsospin scans around the origin: Dr = 5e-4, s graded towards s = 1.
+  ConfigTree make_polar_json()
+  {
+    auto json = make_json(0);
+    json.set_string("/discretization/grid/x_grid", "0:0.0005:0.014");
+    json.set_string("/discretization/grid/y_grid", "0:0.0625:0.75,0.75:0.015625:1");
+    return json;
+  }
+} // namespace
+
+TEST_CASE("A singular explicit breaking biases the smoothed potential unless its exact value is subtracted",
+          "[discretization][EoM][breaking][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  using Model = ModelPolarBreaking;
+  const auto json = make_polar_json();
+  const Point<dim> root(Model::r0, Model::s0);
+
+  for (const double depth : {1.0e-5, 1.5e-5, 2.0e-5, 3.0e-5, 6.0e-5}) {
+    const Model model(depth);
+    REQUIRE(model.Omega(root) == Catch::Approx(-depth).epsilon(1e-10));
+    // probes: the root, then r = 0 at 65 values of s
+    std::vector<Point<dim>> probes{root};
+    for (int i = 0; i <= 64; ++i)
+      probes.emplace_back(0., i / 64.);
+    using Select = Config::EoMConfig::Select;
+    const auto fitted = eom_with_breaking(model, json, Breaking::omitted, Select::lowest, probes);
+    const auto exact = eom_with_breaking(model, json, Breaking::exact, Select::lowest, probes);
+    const auto guarded = eom_with_breaking(model, json, Breaking::omitted, Select::minimum);
+
+    // depth of the smoothed valley relative to the origin, and the spread of the smoothed potential along r = 0
+    const auto spread = [](const BreakingOutcome &o) {
+      const auto [lo, hi] = std::minmax_element(o.V.begin() + 1, o.V.end());
+      return *hi - *lo;
+    };
+    const double fitted_depth = fitted.V[1] - fitted.V[0];
+    const double exact_depth = exact.V[1] - exact.V[0];
+    std::clog << std::setprecision(4) << "[eom breaking] depth " << depth << ": fitted smoothed min ("
+              << fitted.smoothed_minimum[0] << ", " << fitted.smoothed_minimum[1] << ") -> (" << fitted.point[0] << ", "
+              << fitted.point[1] << ") " << to_string(fitted.polish) << ", depth error " << fitted_depth - depth
+              << ", r=0 spread " << spread(fitted) << "; guard -> (" << guarded.point[0] << ", " << guarded.point[1]
+              << ") " << to_string(guarded.polish) << " candidate " << guarded.candidate << " | exact J smoothed min ("
+              << exact.smoothed_minimum[0] << ", " << exact.smoothed_minimum[1] << ") -> (" << exact.point[0] << ", "
+              << exact.point[1] << ") " << to_string(exact.polish) << ", depth error " << exact_depth - depth
+              << ", r=0 spread " << spread(exact) << '\n';
+
+    // Fitted to grad(U - J): the linear cell model of d_r J ~ r^(-1/2) lifts every valley relative to r = 0 by about
+    // 2e-5 and makes the smoothed potential vary along r = 0 (one point of the field space). Shallow valleys are lost:
+    // the smoothed minimum sits at r = 0, where the polish has no acceptable root.
+    CAPTURE(depth);
+    CHECK(fitted_depth - depth < -1.5e-5);
+    CHECK(fitted_depth - depth > -2.5e-5);
+    CHECK(spread(fitted) > 2e-5);
+    if (depth <= 2.0e-5) {
+      CHECK(fitted.smoothed_minimum[0] == Catch::Approx(0.).margin(1e-12));
+      CHECK(fitted.polish == EoMPolishStatus::fallback);
+    } else {
+      CHECK(fitted.polish == EoMPolishStatus::interior);
+      CHECK(distance(fitted.point, root) < 1e-8);
+    }
+
+    // With the exact J: the valley keeps its depth, r = 0 is flat, the minimum is in the root's cell or next to it
+    // (off the face s = 1), and the polish returns the root.
+    CHECK(std::abs(exact_depth - depth) < 2e-6);
+    CHECK(spread(exact) < 1e-9);
+    CHECK(std::abs(exact.smoothed_minimum[0] - Model::r0) < 5e-4);
+    CHECK(std::abs(exact.smoothed_minimum[1] - Model::s0) < 0.015625);
+    CHECK(exact.smoothed_minimum[1] < 1. - 1e-3);
+    CHECK(exact.polish == EoMPolishStatus::interior);
+    CHECK(exact.accepted);
+    CHECK(exact.candidate == 0);
+    CHECK(distance(exact.point, root) < 1e-8);
+  }
+}
+
+TEST_CASE("Without an explicit breaking the EoM search is unchanged", "[discretization][EoM][breaking][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  using Select = Config::EoMConfig::Select;
+  std::vector<Point<dim>> probes;
+  for (int i = 0; i <= 8; ++i)
+    for (int j = 0; j <= 8; ++j)
+      probes.emplace_back(i / 8., j / 8.);
+  const auto same = [](const BreakingOutcome &a, const BreakingOutcome &b) {
+    return a.point == b.point && a.smoothed_minimum == b.smoothed_minimum && a.polish == b.polish &&
+           a.accepted == b.accepted && a.candidate == b.candidate && a.V == b.V;
+  };
+
+  // an empty EoMExplicitBreaking is the call without one, bit for bit
+  const ModelAffineEoM<dim> affine(Point<dim>(0.437, 0.583), {{{4., 1.25}, {1.25, 3.}}});
+  const auto json = make_json(0);
+  for (const auto select : {Select::lowest, Select::minimum})
+    CHECK(same(eom_with_breaking(affine, json, Breaking::omitted, select, probes),
+               eom_with_breaking(affine, json, Breaking::empty, select, probes)));
+  const ModelPolarBreaking polar(2e-5);
+  std::vector<Point<dim>> polar_probes;
+  for (const auto &x : probes)
+    polar_probes.emplace_back(0.014 * x[0], x[1]);
+  for (const auto select : {Select::lowest, Select::minimum})
+    CHECK(same(eom_with_breaking(polar, make_polar_json(), Breaking::omitted, select, polar_probes),
+               eom_with_breaking(polar, make_polar_json(), Breaking::empty, select, polar_probes)));
+
+  // only one of the two members set is no breaking either
+  EoMExplicitBreaking<dim, double> half;
+  half.value = [](const Point<dim> &) { return 1.; };
+  CHECK_FALSE(bool(half));
+}
+
+TEST_CASE("A smooth explicit breaking gives the same EoM point with and without its exact value",
+          "[discretization][EoM][breaking][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  using Select = Config::EoMConfig::Select;
+  std::vector<Point<dim>> probes;
+  for (int i = 0; i <= 8; ++i)
+    for (int j = 0; j <= 8; ++j)
+      probes.emplace_back(i / 8., j / 8.);
+
+  // J = j . x: its gradient is a constant, which the cell models carry exactly, and its nodal interpolant is J
+  const ModelLinearBreaking model;
+  const auto json = make_json(0);
+  const auto fitted = eom_with_breaking(model, json, Breaking::omitted, Select::lowest, probes);
+  const auto exact = eom_with_breaking(model, json, Breaking::exact, Select::lowest, probes);
+  double dV = 0.;
+  for (size_t i = 0; i < probes.size(); ++i)
+    dV = std::max(dV, std::abs(fitted.V[i] - exact.V[i]));
+  std::clog << "[eom breaking] linear J: max |dV| = " << dV << ", |d smoothed minimum| = "
+            << distance(fitted.smoothed_minimum, exact.smoothed_minimum) << ", |d point| = "
+            << distance(fitted.point, exact.point) << '\n';
+  CHECK(dV < 1e-10);
+  CHECK(distance(fitted.smoothed_minimum, exact.smoothed_minimum) < 1e-9);
+  CHECK(exact.polish == fitted.polish);
+  CHECK(distance(fitted.point, exact.point) < 1e-10);
+  CHECK(exact.point[0] == Catch::Approx(ModelLinearBreaking::m[0]).margin(1e-8));
+  CHECK(exact.point[1] == Catch::Approx(ModelLinearBreaking::m[1]).margin(1e-8));
+}
+
+namespace
+{
+  /// The EoM point and the smoothed minimum of ModelSourceEoM with J = c sqrt(2 rho) subtracted exactly.
+  template <typename Discretization> std::array<double, 2> source_minimum_with_breaking(const double c, const int fe_order)
+  {
+    constexpr uint dim = 1;
+    const ModelSourceEoM model(1., 2., c);
+    setup_logger();
+    auto json = make_json(fe_order);
+    RectangularMesh<dim> mesh{Config::ConfigurationMesh<dim>(json)};
+    Discretization discretization(mesh, json);
+    FE::FlowingVariables state(discretization);
+    state.interpolate(model);
+    const auto &dof_handler = discretization.get_dof_handler();
+    auto EoM_cell = dof_handler.begin_active();
+
+    EoMExplicitBreaking<dim, double> split;
+    split.gradient = [](const Point<dim> &, const dealii::Vector<double> &u) { return std::array<double, dim>{{u[0]}}; };
+    split.value = [c](const Point<dim> &x) { return c * std::sqrt(2. * std::max(x[0], 0.)); };
+    const auto result = get_EoM_point_with_potential(
+        EoM_cell, state.spatial_data(), dof_handler, discretization.get_mapping(),
+        [&](const auto &p, const auto &values) { return model.EoM(p, values); },
+        [](const auto &p, const auto &) { return p; }, Config::EoMConfig(json), std::optional<Point<dim>>{},
+        static_cast<DiFfRG::internal::PotentialSystemCache<dim, double> *>(nullptr), EoMLocalField<dim>{}, split);
+    return {{result.point[0], result.smoothed_minimum[0]}};
+  }
+} // namespace
+
+TEST_CASE("A 1D source c sigma with its exact value keeps the zero of the EoM",
+          "[discretization][EoM][breaking][source][fv][cg]")
+{
+  DiFfRG::Init();
+  const double c = GENERATE(0.015, 0.14);
+  const double expected = ModelSourceEoM(1., 2., c).exact_minimum();
+  const auto fv = source_minimum_with_breaking<FV::Discretization<ModelSourceEoM, RectangularMesh<1>>>(c, 0);
+  const auto cg = source_minimum_with_breaking<CG::Discretization<ModelSourceEoM, RectangularMesh<1>>>(c, 1);
+  CAPTURE(c, expected, fv[0], fv[1], cg[0], cg[1]);
+  CHECK(std::abs(fv[0] - expected) < 1e-12 * std::max(1., expected) + 1e-14);
+  CHECK(std::abs(cg[0] - expected) < 1e-12 * std::max(1., expected) + 1e-14);
+  // the smoothed minimum is in the first cell (width 0.1), where the minimum is
+  CHECK(fv[1] < 0.1);
+  CHECK(cg[1] < 0.1);
+  std::clog << "[eom breaking] 1D c = " << c << ": root " << expected << ", smoothed minimum FV " << fv[1] << ", CG "
+            << cg[1] << '\n';
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Face candidates: tangential curvature; continuation from the previous accepted root (EoM_select = "minimum")
+// ---------------------------------------------------------------------------------------------------------------------
+
+TEST_CASE("nD root polish rejects a saddle along a face", "[discretization][EoM][polish][fv][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  const ModelAffineEoM<dim> model(Point<dim>(0.48, 0.52), {{{3., 0.}, {0., 3.}}});
+  const double b = 0.52;
+  // F_0 jumps upward across x_0 = 0.5 (a kink in x_0), but F_1 = -3 (x_1 - b): a maximum along the face
+  const EoMLocalField<dim> saddle = [&](const Cell2 &cell, const Point<dim> &x) {
+    return std::array<double, dim>{{cell->center()[0] < 0.5 ? -1. : 2., -3. * (x[1] - b)}};
+  };
+  const auto result = polish_with_model<dim>(model, saddle);
+  CAPTURE(result.point[0], result.point[1], int(result.polish));
+  CHECK(result.polish == EoMPolishStatus::fallback);
+  // a steep normal field (slope 1e4) must not loosen the tangential test
+  const EoMLocalField<dim> steep = [&](const Cell2 &cell, const Point<dim> &x) {
+    const double jump = cell->center()[0] < 0.5 ? -1. : 2.;
+    return std::array<double, dim>{{jump + 1e4 * (x[0] - 0.5), -3. * (x[1] - b)}};
+  };
+  CHECK(polish_with_model<dim>(model, steep).polish == EoMPolishStatus::fallback);
+  // a saddle on one side only (the mean tangential field vanishes): rejected
+  const EoMLocalField<dim> one_sided = [&](const Cell2 &cell, const Point<dim> &x) {
+    const bool lower = cell->center()[0] < 0.5;
+    return std::array<double, dim>{{lower ? -1. : 2., (lower ? 3. : -3.) * (x[1] - b)}};
+  };
+  CHECK(polish_with_model<dim>(model, one_sided).polish != EoMPolishStatus::face);
+  // the same kink with F_1 = +3 (x_1 - b) is still the face minimum
+  const EoMLocalField<dim> kink = [&](const Cell2 &cell, const Point<dim> &x) {
+    return std::array<double, dim>{{cell->center()[0] < 0.5 ? -1. : 2., 3. * (x[1] - b)}};
+  };
+  const auto ok = polish_with_model<dim>(model, kink);
+  CHECK(ok.polish == EoMPolishStatus::face);
+  CHECK(ok.point[0] == Catch::Approx(0.5).margin(1e-12));
+  CHECK(ok.point[1] == Catch::Approx(b).margin(1e-9));
+}
+
+TEST_CASE("EoM_select = minimum continues from the previous accepted root", "[discretization][EoM][select]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  using Select = Config::EoMConfig::Select;
+  // the smoothed potential (from the model) has its only minimum at (0.15, 0.5); the field the polish sees
+  const ModelAffineEoM<dim> model(Point<dim>(0.15, 0.5), {{{3., 0.}, {0., 3.}}});
+  SECTION("the smoothed minimum has no root nearby, the previous root is a genuine minimum: kept")
+  {
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{3. * (x[0] - 0.7), 3. * (x[1] - 0.5)}};
+    };
+    const auto without = polish_with_model<dim>(model, field, Select::minimum);
+    CHECK(without.polish == EoMPolishStatus::fallback);
+    CHECK_FALSE(without.accepted);
+    const auto with = polish_with_model<dim>(model, field, Select::minimum, std::nullopt, Point<dim>(0.69, 0.51));
+    CAPTURE(with.point[0], with.point[1]);
+    CHECK(with.accepted);
+    CHECK(with.candidate == continuation_candidate);
+    CHECK(with.polish == EoMPolishStatus::interior);
+    CHECK(with.point[0] == Catch::Approx(0.7).margin(1e-8));
+    CHECK(with.point[1] == Catch::Approx(0.5).margin(1e-8));
+    // "lowest" ignores the previous root: identical to the call without it
+    const auto lowest = polish_with_model<dim>(model, field, Select::lowest);
+    const auto lowest_prev = polish_with_model<dim>(model, field, Select::lowest, std::nullopt, Point<dim>(0.69, 0.51));
+    CHECK(lowest_prev.point == lowest.point);
+    CHECK(lowest_prev.polish == lowest.polish);
+    CHECK(lowest_prev.smoothed_minimum == lowest.smoothed_minimum);
+  }
+  SECTION("an accepted global root that is higher loses to the continuation root (line integral of F)")
+  {
+    // F_0 = 3 (x_0 - 0.15) below x_0 = 0.4 and 3 (x_0 - 0.7) above: V(0.7) - V(0.15) = 0.09375 - 0.135 < 0
+    const EoMLocalField<dim> field = [&](const Cell2 &cell, const Point<dim> &x) {
+      const double x0 = cell->center()[0] < 0.4 ? 0.15 : 0.7;
+      return std::array<double, dim>{{3. * (x[0] - x0), 3. * (x[1] - 0.5)}};
+    };
+    const auto global = polish_with_model<dim>(model, field, Select::minimum);
+    CHECK(global.point[0] == Catch::Approx(0.15).margin(1e-8));
+    const auto with = polish_with_model<dim>(model, field, Select::minimum, std::nullopt, Point<dim>(0.69, 0.51));
+    CAPTURE(with.point[0], with.point[1], with.candidate);
+    CHECK(with.accepted);
+    CHECK(with.candidate == continuation_candidate);
+    CHECK(with.point[0] == Catch::Approx(0.7).margin(1e-8));
+  }
+  SECTION("the same root from both starts keeps candidate 0")
+  {
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{3. * (x[0] - 0.16), 3. * (x[1] - 0.5)}};
+    };
+    const auto with = polish_with_model<dim>(model, field, Select::minimum, std::nullopt, Point<dim>(0.17, 0.51));
+    CHECK(with.candidate == 0);
+    CHECK(with.point[0] == Catch::Approx(0.16).margin(1e-8));
+  }
+  SECTION("a lower minimum at the smoothed minimum still wins over the previous root")
+  {
+    const EoMLocalField<dim> field = [&](const Cell2 &cell, const Point<dim> &x) {
+      const double x0 = cell->center()[0] < 0.5 ? 0.15 : 0.7;
+      return std::array<double, dim>{{3. * (x[0] - x0), 3. * (x[1] - 0.5)}};
+    };
+    const auto with = polish_with_model<dim>(model, field, Select::minimum, std::nullopt, Point<dim>(0.69, 0.51));
+    CAPTURE(with.point[0], with.point[1], with.candidate);
+    CHECK(with.accepted);
+    CHECK(with.candidate == 0);
+    CHECK(with.point[0] == Catch::Approx(0.15).margin(1e-8));
+  }
+}
+
+TEST_CASE("EoM_fallback is parsed and validated", "[discretization][EoM][fallback][configuration]")
+{
+  using Fallback = Config::EoMConfig::Fallback;
+  auto json = make_json(0);
+  CHECK(Config::EoMConfig(json).fallback == Fallback::smoothed);
+  json().as_object()["discretization"].as_object()["EoM_fallback"] = "grid";
+  CHECK_THROWS(Config::EoMConfig(json)); // needs EoM_root_polish = all
+  json().as_object()["discretization"].as_object()["EoM_root_polish"] = "all";
+  CHECK(Config::EoMConfig(json).fallback == Fallback::grid);
+  json().as_object()["discretization"].as_object()["EoM_fallback"] = "nearest";
+  CHECK_THROWS(Config::EoMConfig(json));
+}
+
+TEST_CASE("grid_minimum_seed is the cell centre of lowest potential", "[discretization][EoM][fallback][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  setup_logger();
+  auto json = make_json(0);
+  json.set_string("/discretization/grid/x_grid", "0:0.05:0.3,0.3:0.1:1");
+  json.set_string("/discretization/grid/y_grid", "0:0.1:0.5,0.5:0.025:1");
+  RectangularMesh<dim> mesh{Config::ConfigurationMesh<dim>(json)};
+  using Model = ModelAffineEoM<dim>;
+  using Discretization = FV::Discretization<typename Model::Components, RectangularMesh<dim>, double>;
+  Discretization discretization(mesh, json);
+  const auto &dof_handler = discretization.get_dof_handler();
+  // V = (x0 - a)^2 + 2 (x1 - b)^2 + 0.6 (x0 - a)(x1 - b): along the grid lines the field is linear, so the trapezoid
+  // is exact and the constant first segment shifts every line x1 = const by the same amount -> the exact argmin
+  for (const auto &ab : std::vector<std::array<double, 2>>{{0.37, 0.61}, {0.12, 0.93}, {0.81, 0.18}}) {
+    const double a = ab[0], b = ab[1];
+    const auto V = [&](const Point<dim> &x) {
+      return (x[0] - a) * (x[0] - a) + 2. * (x[1] - b) * (x[1] - b) + 0.6 * (x[0] - a) * (x[1] - b);
+    };
+    const auto field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{2. * (x[0] - a) + 0.6 * (x[1] - b), 4. * (x[1] - b) + 0.6 * (x[0] - a)}};
+    };
+    Point<dim> expected;
+    double best = std::numeric_limits<double>::infinity();
+    for (const auto &cell : dof_handler.active_cell_iterators())
+      if (V(cell->center()) < best) {
+        best = V(cell->center());
+        expected = cell->center();
+      }
+    const auto seed = DiFfRG::internal::grid_minimum_seed(dof_handler, field);
+    REQUIRE(seed.has_value());
+    CAPTURE(a, b, (*seed)[0], (*seed)[1], expected[0], expected[1]);
+    CHECK((*seed).distance(expected) < 1e-12);
+  }
+  // a non-finite field value: no seed
+  const auto bad = [](const Cell2 &, const Point<dim> &) {
+    return std::array<double, dim>{{std::numeric_limits<double>::quiet_NaN(), 0.}};
+  };
+  CHECK_FALSE(DiFfRG::internal::grid_minimum_seed(dof_handler, bad).has_value());
+}
+
+TEST_CASE("EoM_fallback = grid replaces a fallback", "[discretization][EoM][fallback][2d]")
+{
+  DiFfRG::Init();
+  constexpr uint dim = 2;
+  using Select = Config::EoMConfig::Select;
+  using Fallback = Config::EoMConfig::Fallback;
+  // the smoothed potential has its only minimum at (0.15, 0.5), the polish field its root at (0.7, 0.5)
+  const ModelAffineEoM<dim> model(Point<dim>(0.15, 0.5), {{{3., 0.}, {0., 3.}}});
+  SECTION("no root near the smoothed minimum: the grid seed polishes to the root")
+  {
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{3. * (x[0] - 0.7), 3. * (x[1] - 0.5)}};
+    };
+    for (const auto select : {Select::lowest, Select::minimum}) {
+      const auto smoothed = polish_with_model<dim>(model, field, select);
+      CHECK(smoothed.polish == EoMPolishStatus::fallback);
+      const auto grid = polish_with_model<dim>(model, field, select, std::nullopt, std::nullopt, nullptr, Fallback::grid);
+      CAPTURE(grid.point[0], grid.point[1]);
+      CHECK(grid.accepted);
+      CHECK(grid.candidate == grid_candidate);
+      CHECK(grid.polish == EoMPolishStatus::interior);
+      CHECK(grid.point[0] == Catch::Approx(0.7).margin(1e-8));
+      CHECK(grid.point[1] == Catch::Approx(0.5).margin(1e-8));
+    }
+  }
+  SECTION("an accepted root is not touched")
+  {
+    const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+      return std::array<double, dim>{{3. * (x[0] - 0.16), 3. * (x[1] - 0.5)}};
+    };
+    const auto smoothed = polish_with_model<dim>(model, field, Select::minimum);
+    const auto grid =
+        polish_with_model<dim>(model, field, Select::minimum, std::nullopt, std::nullopt, nullptr, Fallback::grid);
+    CHECK(grid.point == smoothed.point);
+    CHECK(grid.candidate == smoothed.candidate);
   }
 }
