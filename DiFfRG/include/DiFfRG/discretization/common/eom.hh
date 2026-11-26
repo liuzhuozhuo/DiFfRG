@@ -36,6 +36,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <string>
 #include <deque>
 #include <limits>
 #include <functional>
@@ -1714,7 +1718,9 @@ namespace DiFfRG
      * - boundary: on a domain face x_d = const of a cell (or an edge/corner), the remaining components zero and
      *   F_d pointing out of the domain (F_d >= 0 at a lower, <= 0 at an upper face): a constrained minimum;
      * - face: on an interior face with normal d between two patch cells, F_d jumping from < 0 (lower cell) to >= 0
-     *   (upper cell), the tangential components of the mean of both sides zero: the minimum at a kink.
+     *   (upper cell), the tangential components of the mean of both sides zero, or held at a domain-boundary face both
+     *   cells share and pointing out of the domain on both sides: the minimum at a kink (also where it ends on the
+     *   boundary).
      * Interior and boundary candidates must have a positive semidefinite symmetric Jacobian of their free components, face
      * candidates on both sides in the tangential components (up to -1e-8 times the largest entry of the matrix).
      * The potential of a candidate relative to @p guess is the line integral of F along the segment from @p guess.
@@ -1780,6 +1786,19 @@ namespace DiFfRG
           if (std::isfinite(f)) F_scale = std::max(F_scale, std::abs(f));
       }
       const double tol = std::max(abs_tol, 1e-10 * F_scale);
+
+      // DIFFRG_EOM_DEBUG set: when no candidate is accepted, print why each one was rejected (stderr).
+      static const bool debug = std::getenv("DIFFRG_EOM_DEBUG") != nullptr;
+      std::ostringstream log;
+      const auto vec_str = [](const Vec &v) {
+        std::ostringstream o;
+        o << "(";
+        for (int d = 0; d < dim; ++d)
+          o << (d ? ", " : "") << v[d];
+        o << ")";
+        return o.str();
+      };
+      double last_residual = 0.;
 
       // The field a candidate solve uses: one cell, or the mean of two (a face).
       struct Source {
@@ -1854,10 +1873,13 @@ namespace DiFfRG
               break;
             }
           }
-          if (!improved) return false;
+          if (!improved) {
+            last_residual = r, out = x;
+            return false;
+          }
         }
+        last_residual = r, out = x;
         if (!(r <= tol)) return false;
-        out = x;
         return true;
       };
 
@@ -1975,15 +1997,31 @@ namespace DiFfRG
             x[d] = choice == 2 ? box.hi[d] : box.lo[d];
           }
           if (!valid) continue;
-          Vec root;
-          if (!solve(src, box, fixed, x, root)) continue;
+          Vec root{};
+          if (!solve(src, box, fixed, x, root)) {
+            if (debug)
+              log << "  cell " << i << " lo " << vec_str(box.lo) << " code " << code << ": no root, |F_free| "
+                  << last_residual << " > tol " << tol << " at " << vec_str(root) << " F " << vec_str(F_of(src, root))
+                  << "\n";
+            continue;
+          }
           const auto f = F_of(src, root);
           bool kkt = true;
           for (int d = 0; d < dim; ++d)
             if (fixed[d]) kkt = kkt && (side[d] < 0 ? f[d] >= -tol : f[d] <= tol);
-          if (!kkt) continue;
+          if (!kkt) {
+            if (debug)
+              log << "  cell " << i << " lo " << vec_str(box.lo) << " code " << code << ": root " << vec_str(root)
+                  << " fails KKT, F " << vec_str(f) << "\n";
+            continue;
+          }
           const auto eig = min_eigenvalues(src, root, box, fixed);
-          if (!psd(eig.sub, eig.scale)) continue;
+          if (!psd(eig.sub, eig.scale)) {
+            if (debug)
+              log << "  cell " << i << " lo " << vec_str(box.lo) << " code " << code << ": root " << vec_str(root)
+                  << " not PSD, eig " << eig.sub << " scale " << eig.scale << "\n";
+            continue;
+          }
           candidates.push_back({root, code == 0 ? EoMPolishStatus::interior : EoMPolishStatus::boundary, potential(root),
                                 eig.all, i});
         }
@@ -2002,20 +2040,74 @@ namespace DiFfRG
             fbox.hi[e] = std::min(box.hi[e], boxes[j].hi[e]);
           }
           fbox.lo[d] = fbox.hi[d] = box.hi[d];
-          std::array<bool, dim> fixed{};
-          fixed[d] = true;
-          Vec x = start_point(fbox);
-          x[d] = box.hi[d];
-          Vec root;
-          if (!solve(Source{i, j}, fbox, fixed, x, root)) continue;
-          const double below = F(i, root)[d], above = F(j, root)[d];
-          if (!(below < 0. && above >= 0.)) continue;
-          // a minimum at the kink needs a positive semidefinite tangential Hessian on both sides (the normal direction
-          // is the upward jump checked above): rejects saddles along the face
-          const auto lower = min_eigenvalues(Source{i, i}, root, box, fixed);
-          const auto upper_eig = min_eigenvalues(Source{j, j}, root, boxes[j], fixed);
-          if (!psd(lower.sub, lower.scale) || !psd(upper_eig.sub, upper_eig.scale)) continue;
-          candidates.push_back({root, EoMPolishStatus::face, potential(root), upper_eig.all, j});
+          // The tangential directions free, or held at a domain-boundary face both cells share (a kink that ends on
+          // the domain boundary, e.g. a radial face root at rho_c = 0): 3^(dim-1) choices, as for the cell candidates.
+          uint combos = 1;
+          for (int e = 0; e < dim; ++e)
+            if (e != d) combos *= 3;
+          for (uint code = 0; code < combos; ++code) {
+            std::array<bool, dim> fixed{};
+            std::array<int, dim> side{};
+            fixed[d] = true;
+            Vec x = start_point(fbox);
+            x[d] = box.hi[d];
+            bool valid = true;
+            uint c = code;
+            for (int e = 0; e < dim; ++e) {
+              if (e == d) continue;
+              const uint choice = c % 3;
+              c /= 3;
+              if (choice == 0) continue;
+              const unsigned int bface = 2 * e + (choice == 2 ? 1 : 0);
+              if (!cell->at_boundary(bface) || !upper->at_boundary(bface)) {
+                valid = false;
+                break;
+              }
+              fixed[e] = true;
+              side[e] = choice == 2 ? 1 : -1;
+              x[e] = choice == 2 ? fbox.hi[e] : fbox.lo[e];
+            }
+            if (!valid) continue;
+            Vec root{};
+            if (!solve(Source{i, j}, fbox, fixed, x, root)) {
+              if (debug)
+                log << "  face " << i << "|" << j << " dir " << d << " at " << box.hi[d] << " code " << code
+                    << ": no root, |F_free| " << last_residual << " at " << vec_str(root) << " F "
+                    << vec_str(F_of(Source{i, j}, root)) << "\n";
+              continue;
+            }
+            const double below = F(i, root)[d], above = F(j, root)[d];
+            if (!(below < 0. && above >= 0.)) {
+              if (debug)
+                log << "  face " << i << "|" << j << " dir " << d << " at " << box.hi[d] << " code " << code
+                    << ": root " << vec_str(root) << " no upward jump, F_d below " << below << " above " << above
+                    << "\n";
+              continue;
+            }
+            // the held boundary components must point out of the domain on both sides (a constrained minimum)
+            const auto fl = F(i, root), fu = F(j, root);
+            bool kkt = true;
+            for (int e = 0; e < dim; ++e)
+              if (e != d && fixed[e])
+                kkt = kkt && (side[e] < 0 ? (fl[e] >= -tol && fu[e] >= -tol) : (fl[e] <= tol && fu[e] <= tol));
+            if (!kkt) {
+              if (debug)
+                log << "  face " << i << "|" << j << " dir " << d << " code " << code << ": root " << vec_str(root)
+                    << " fails KKT, F below " << vec_str(fl) << " above " << vec_str(fu) << "\n";
+              continue;
+            }
+            // a minimum at the kink needs a positive semidefinite Hessian of the free tangential components on both
+            // sides (the normal direction is the upward jump checked above): rejects saddles along the face
+            const auto lower = min_eigenvalues(Source{i, i}, root, box, fixed);
+            const auto upper_eig = min_eigenvalues(Source{j, j}, root, boxes[j], fixed);
+            if (!psd(lower.sub, lower.scale) || !psd(upper_eig.sub, upper_eig.scale)) {
+              if (debug)
+                log << "  face " << i << "|" << j << " dir " << d << " code " << code << ": root " << vec_str(root)
+                    << " not PSD, eig below " << lower.sub << " above " << upper_eig.sub << "\n";
+              continue;
+            }
+            candidates.push_back({root, EoMPolishStatus::face, potential(root), upper_eig.all, j});
+          }
         }
       }
 
@@ -2023,6 +2115,9 @@ namespace DiFfRG
       for (const auto &cand : candidates)
         if (std::isfinite(cand.V) && (!best || cand.V < best->V)) best = &cand;
       if (best == nullptr) {
+        if (debug)
+          std::fprintf(stderr, "[EoM debug] polish fallback: guess %s, %zu patch cells, tol %g\n%s",
+                       vec_str(g).c_str(), patch.size(), tol, log.str().c_str());
         const long i = cell_of(g);
         if (i >= 0) result.hessian_min_eigenvalue = min_eigenvalues(Source{size_t(i), size_t(i)}, g, boxes[i],
                                                                     std::array<bool, dim>{})

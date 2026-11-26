@@ -1773,6 +1773,29 @@ TEST_CASE("nD root polish finds the minimum at a kink, on a boundary, and falls 
     CHECK(result.point[0] == Catch::Approx(0.).margin(1e-12));
     CHECK(result.point[1] == Catch::Approx(b).margin(1e-9));
   }
+  SECTION("kink ending on the boundary: F_0 jumps across x_0 = 0.5, F_1 > 0 holds x_1 at 0")
+  {
+    // QMIsospin, 2026-11-26: a radial face root of the polar map at rho_c = 0 (normal phase, the charged gap pointing
+    // out of the domain) had no candidate (F_0 has no zero in either cell, F_1 none on the face) and fell back to a
+    // cell centre with a spurious condensate.
+    const ModelAffineEoM<dim> near_corner(Point<dim>(0.49, 0.02), {{{3., 0.}, {0., 3.}}});
+    const EoMLocalField<dim> field = [&](const Cell2 &cell, const Point<dim> &) {
+      return std::array<double, dim>{{cell->center()[0] < 0.5 ? -1. : 2., 0.5}};
+    };
+    Point<dim> cell_center;
+    const auto result = polish_with_model<dim>(near_corner, field, Config::EoMConfig::Select::lowest, std::nullopt,
+                                               std::nullopt, &cell_center);
+    CAPTURE(result.point[0], result.point[1]);
+    CHECK(result.polish == EoMPolishStatus::face);
+    CHECK(result.point[0] == Catch::Approx(0.5).margin(1e-12));
+    CHECK(result.point[1] == Catch::Approx(0.).margin(1e-12));
+    CHECK(cell_center[0] > 0.5);
+    // F_1 < 0 points into the domain: no constrained minimum at the corner
+    const EoMLocalField<dim> inward = [&](const Cell2 &cell, const Point<dim> &) {
+      return std::array<double, dim>{{cell->center()[0] < 0.5 ? -1. : 2., -0.5}};
+    };
+    CHECK(polish_with_model<dim>(near_corner, inward).polish != EoMPolishStatus::face);
+  }
   SECTION("no root near the smoothed minimum: fallback")
   {
     const ModelAffineEoM<dim> centred(Point<dim>(0.5, 0.5), {{{3., 0.}, {0., 3.}}});
