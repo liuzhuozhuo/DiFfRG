@@ -1831,6 +1831,31 @@ TEST_CASE("nD root polish finds the minimum at a kink, on a boundary, and falls 
     CHECK(result.point[1] == Catch::Approx(s0).margin(1e-8));
     CHECK(result.hessian_min_eigenvalue > 0.);
   }
+  SECTION("root next to a singular face, started on the face (polar map with lambda pi_c, s -> 0)")
+  {
+    // The mirror of the previous section: an explicit pion source lambda pi_c, pi_c = sqrt(2 r s) + 1e-14 (QMIsospin
+    // PLAN_source.md), F_s ~ -lambda r / pi_c is ~ -1e12 on the face s = 0, where the smoothed minimum lies; the tilted
+    // minimum is a fraction of the first cell inside (a quarter cell, and 1/50 of a cell as in the uncondensed phase).
+    for (const double s0 : {0.025, 0.002}) {
+      CAPTURE(s0);
+      const ModelAffineEoM<dim> on_face(Point<dim>(0.55, 0.0), {{{3., 0.}, {0., 3.}}});
+      const double lambda = 0.05, r0 = 0.55;
+      const double pic0 = std::sqrt(2. * r0 * s0);
+      const double w0 = lambda / pic0, a0 = lambda * s0 / pic0;
+      const EoMLocalField<dim> field = [&](const Cell2 &, const Point<dim> &x) {
+        const double r = x[0], s = x[1];
+        const double pic = std::sqrt(2. * std::max(r, 0.) * std::max(s, 0.)) + 1e-14;
+        return std::array<double, dim>{{a0 + 3. * (r - r0) - lambda * s / pic, r * w0 - lambda * r / pic}};
+      };
+      const auto result = polish_with_model<dim>(on_face, field);
+      CAPTURE(result.point[0], result.point[1], result.smoothed_minimum[0], result.smoothed_minimum[1]);
+      REQUIRE(result.smoothed_minimum[1] == Catch::Approx(0.).margin(1e-12));
+      CHECK(result.polish == EoMPolishStatus::interior);
+      CHECK(result.point[0] == Catch::Approx(r0).margin(1e-8));
+      CHECK(result.point[1] == Catch::Approx(s0).margin(1e-8));
+      CHECK(result.hessian_min_eigenvalue > 0.);
+    }
+  }
   SECTION("indefinite root rejected: a saddle F = (x_0 - 0.5, -(x_1 - 0.5)) has no acceptable interior candidate")
   {
     const ModelAffineEoM<dim> centred(Point<dim>(0.5, 0.5), {{{3., 0.}, {0., 3.}}});
